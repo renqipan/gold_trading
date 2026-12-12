@@ -1,17 +1,9 @@
-# GitHub Actions production seeds
+# V2 冻结输入
 
-The two compressed files in this directory are deterministic bootstrap inputs for a fresh
-GitHub-hosted runner:
+confirmed_v2.csv 是日更与离线重放的共同起点。共 3052 行，SHA-256 固定在 research/confirmed.py。
 
-- `gold_eastmoney.csv.gz`: canonical COMEX proxy history through the last confirmed session
-  available when automation was introduced.
-- `dgs3mo_cash_yield.csv.gz`: FRED DGS3MO history used for conservative cash accrual.
-
-The workflow expands these files into the ignored `data/raw/` runtime directory. The production
-pipeline then appends newer COMEX rows and refreshes DGS3MO when due. Runtime cache changes are
-not committed; the existing release script continues to stage only the four public website JSON
-files.
-
-Keeping a fixed seed prevents a new runner from silently rebuilding old backtest history from a
-different vendor series. Confirmed published history remains immutable, while the previously
-published provisional tail may be refreshed once it settles.
+- 2015-02-09 至 2026-07-10 使用 gold_eastmoney.csv.gz 中已存档的 QO00Y 四价。切去早期三个长缺口所在区段，再进行特征预热。旧缓存可能包含此前程序做过的高低价修复。未自行插补缺失交易日。
+- 2026-07-13 至 12-11 使用 2026-12-12 收盘确认时点后取得的 AkShare/Sina GC 历史。保留原值。7 月 13 日、7 月 27 日、9 月 28 日、11 月 2 日、11 月 23 日的开盘价越过高低区间。引擎屏蔽这些开盘，无法使用开盘价买入，原定规则卖单延至可见开盘，盘中止损取当日最低价。该例外只对应固定种子。新行情不允许自动改写高低价。
+- yield_date 和 cash_yield_pct 取本次下载的 FRED DGS3MO 中交易日当天或此前最近非空观测。属于历史修订序列，没有历史实际发布时间。成交模拟计息再滞后一行。
+- 新日期保存在 public/data/gold_forward_v2.json，每行附首次可得四价、利率、抓取及决策时间、仓位、现金和未成交订单。日更从这些冻结输入重演，不用供应商事后修订覆盖它们。
+- 两个旧 gzip 保留供 V1 存档分析。V2 不再从压缩包启动后下载并覆盖历史。

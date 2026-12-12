@@ -10,13 +10,16 @@
     "build": "next build --webpack",
     "start": "next start",
     "lint": "tsc --noEmit --project tsconfig.lint.json",
-    "check:data": "node scripts/check-site-data.mjs",
+    "check:data": "node scripts/check-site-data.mjs && node scripts/test_site_data.mjs",
     "test:sources": ".venv-research/bin/python scripts/test_data_sources.py",
-    "test:strategy": ".venv-research/bin/python scripts/test_strategy_engine.py",
+    "test:strategy": ".venv-research/bin/python scripts/test_strategy_engine.py && .venv-research/bin/python scripts/test_v2.py",
     "update:data": ".venv-research/bin/python research/gold_research_pipeline.py",
     "update:daily": "bash scripts/update_website_daily.sh",
-    "update:site": "npm run update:data && npm run check:data && npm run build",
-    "verify": "npm run test:strategy && npm run check:data && npm run lint && npm run build"
+    "update:site": "npm run update:data && npm run verify",
+    "verify": "npm run test:strategy && npm run check:data && npm run check:replay && npm run lint && npm run build",
+    "research:v2": ".venv-research/bin/python scripts/evaluate_v2.py",
+    "compare:versions": ".venv-research/bin/python scripts/compare_versions.py",
+    "check:replay": ".venv-research/bin/python scripts/compare_versions.py --check-site"
   },
   "dependencies": {
     "next": "^16.2.10",

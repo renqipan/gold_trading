@@ -16,7 +16,7 @@ readonly -a DATA_FILES=(
   "public/data/gold_research_latest.json"
   "public/data/gold_price_series.json"
   "public/data/gold_backtest.json"
-  "public/data/gold_forward_ledger.json"
+  "public/data/gold_forward_v2.json"
 )
 
 die() {
@@ -42,7 +42,7 @@ assert_only_owned_changes() {
     [[ -z "${status_line}" ]] && continue
     changed_path="${status_line:3}"
     case "${changed_path}" in
-      public/data/gold_research_latest.json|public/data/gold_price_series.json|public/data/gold_backtest.json|public/data/gold_forward_ledger.json)
+      public/data/gold_research_latest.json|public/data/gold_price_series.json|public/data/gold_backtest.json|public/data/gold_forward_v2.json)
         ;;
       *)
         die "更新过程产生了非预期文件改动：${changed_path}"
@@ -92,14 +92,17 @@ const paths = [
   "public/data/gold_research_latest.json",
   "public/data/gold_price_series.json",
   "public/data/gold_backtest.json",
-  "public/data/gold_forward_ledger.json",
+  "public/data/gold_forward_v2.json",
 ];
 const payload = {};
 for (const path of paths) {
   const value = JSON.parse(fs.readFileSync(path, "utf8"));
   if (path.endsWith("gold_research_latest.json")) {
     delete value.dataQuality;
-    if (value.priceStatus) delete value.priceStatus.observedAt;
+    if (value.priceStatus) {
+      delete value.priceStatus.observedAt;
+      delete value.priceStatus.fetchedAt;
+    }
   }
   payload[path] = value;
 }
@@ -116,7 +119,7 @@ const fs = require("node:fs");
 const startHead = process.argv[2];
 
 function oldJson(path) {
-  return JSON.parse(execFileSync("git", ["show", `${startHead}:${path}`], { encoding: "utf8" }));
+  return JSON.parse(execFileSync("git", ["show", `${startHead}:${path}`], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }));
 }
 function newJson(path) {
   return JSON.parse(fs.readFileSync(path, "utf8"));
@@ -137,6 +140,12 @@ function validateDateTopology(path) {
       continue;
     }
   }
+  for (const row of before) {
+    const newRow = afterByDate.get(row.date);
+    if (newRow && JSON.stringify(newRow) !== JSON.stringify(row)) {
+      throw new Error(`已确认的历史发生变化：${path} ${row.date}`);
+    }
+  }
   const oldMax = oldDates.at(-1);
   for (const row of after) {
     if (!oldDates.includes(row.date) && row.date <= oldMax) {
@@ -145,16 +154,14 @@ function validateDateTopology(path) {
   }
 }
 
-// Upstream daily bars and FRED observations may be corrected after publication.
-// Existing public values may follow those corrections, while date topology and the
-// separately validated forward ledger remain append-only.
+// V2: confirmed rows must remain fixed, including the recorded input vintage.
 validateDateTopology("public/data/gold_price_series.json");
 validateDateTopology("public/data/gold_backtest.json");
 
-const ledgerPath = "public/data/gold_forward_ledger.json";
+const ledgerPath = "public/data/gold_forward_v2.json";
 const beforeLedger = oldJson(ledgerPath);
 const afterLedger = newJson(ledgerPath);
-for (const key of ["strategyVersion", "executionEngineVersion", "configFingerprint", "start", "appendOnly"]) {
+for (const key of ["strategyVersion", "executionEngineVersion", "configFingerprint", "start", "appendOnly", "seedSha256"]) {
   if (beforeLedger[key] !== afterLedger[key]) throw new Error(`前瞻账本元数据变化：${key}`);
 }
 const priorRecords = beforeLedger.records || [];

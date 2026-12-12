@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
-import inspect
 import json
 import math
 import os
 import random
+import shutil
 import subprocess
+import tempfile
 import time
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
+from importlib.metadata import version
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -22,16 +25,21 @@ from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
+if __package__:
+    from . import confirmed
+else:
+    import confirmed
+
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC_DATA = ROOT / "public" / "data"
 LOCAL_LOGS = ROOT / "local_logs"
 RAW_DATA = ROOT / "data" / "raw"
-FORWARD_LEDGER = PUBLIC_DATA / "gold_forward_ledger.json"
-PUBLISHED_LATEST = PUBLIC_DATA / "gold_research_latest.json"
+LEDGER_NAME = "gold_forward_v2.json"
+LEGACY_SHA = "5679f0b342652af53acec52a926669fc55cd368b708609fe8f7fac5b6e5b331f"
 OFFLINE_MODE = False
-
-FORMAL_STRATEGY_VERSION = "2026-07-13-v1"
-EXECUTION_ENGINE_VERSION = "strict-next-open-v2"
+ACTIVE_STRATEGY = "V1"
+FORMAL_STRATEGY_VERSION = "2026-12-12-v1-net-risk"
+EXECUTION_ENGINE_VERSION = "v1-next-open-net-risk"
 
 REQUEST_USER_AGENTS = [
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
@@ -44,7 +52,7 @@ REQUEST_USER_AGENTS = [
 class RiskConfig:
     train_end_date: str = "2021-02-23"
     validation_end_date: str = "2023-02-27"
-    forward_holdout_start_date: str = "2026-07-13"
+    forward_holdout_start_date: str = confirmed.START
     max_position: float = 1.0
     max_leverage: float = 1.0
     long_only: bool = True
@@ -74,6 +82,33 @@ class RiskConfig:
     live_hard_drawdown_position: float = 0.0
 
     def __post_init__(self) -> None:
+        for name, value in asdict(self).items():
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError(f"Non-finite risk parameter: {name}")
+        for name in (
+            "atr_window",
+            "hmm_retrain_every_days",
+            "hmm_exit_confirmation_days",
+            "meta_event_gap_days",
+            "hard_drawdown_cooldown_days",
+        ):
+            value = getattr(self, name)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        if not 0 <= self.realistic_cost_bps < 10000 or self.cusum_threshold_mult <= 0:
+            raise ValueError("Invalid cost or CUSUM threshold")
+        if not (
+            0 < self.max_single_loss <= 1
+            and 0 < self.normal_trend_risk_budget <= 1
+            and 0 < self.strong_trend_risk_budget <= 1
+            and self.stop_atr_multiple > 0
+            and self.profit_atr_multiple > 0
+            and 0 < self.max_drawdown_soft < self.max_drawdown_hard <= 1
+            and self.hard_drawdown_cooldown_days > 0
+        ):
+            raise ValueError("Invalid risk parameters")
+        if not 0 < self.live_soft_drawdown_position < 1 or self.live_hard_drawdown_position != 0:
+            raise ValueError("Invalid drawdown targets")
         if not self.long_only:
             raise ValueError("The formal gold strategy is long-only")
         if not 0 < self.max_position <= 1.0:
@@ -92,11 +127,6 @@ STATE_TO_CODE = {
     "震荡": "s3",
     "恐慌": "s4",
 }
-
-
-def ensure_dirs() -> None:
-    for path in [PUBLIC_DATA, LOCAL_LOGS, RAW_DATA]:
-        path.mkdir(parents=True, exist_ok=True)
 
 
 def browser_headers(referer: str = "https://quote.eastmoney.com/") -> dict[str, str]:
@@ -149,23 +179,6 @@ def write_json_atomic(path: Path, payload: Any, *, indent: int | None = None) ->
         encoding="utf-8",
     )
     os.replace(temporary, path)
-
-
-def build_price_status(latest_date: pd.Timestamp) -> dict[str, Any]:
-    """Describe whether the newest quote is a settled daily bar or a live intraday snapshot."""
-    session_date = pd.Timestamp(latest_date).date()
-    shanghai_now = pd.Timestamp.now(tz="Asia/Shanghai")
-    settlement_lag_days = 1 if shanghai_now.hour >= 8 else 2
-    confirmed_through = (shanghai_now.normalize() - pd.Timedelta(days=settlement_lag_days)).date()
-    is_final = session_date <= confirmed_through
-    return {
-        "kind": "confirmed_daily_close" if is_final else "intraday_snapshot",
-        "isFinal": is_final,
-        "sessionDate": str(session_date),
-        "observedAt": pd.Timestamp.now(tz="UTC").isoformat(),
-        "timezone": "Asia/Shanghai",
-        "settlementRule": "COMEX session is treated as final after 08:00 Asia/Shanghai on the next calendar day",
-    }
 
 
 def random_request_pause(attempt: int) -> None:
@@ -227,283 +240,42 @@ def request_text(url: str, timeout: int = 20, attempts: int = 3) -> str:
         raise RuntimeError(f"text request failed after retries: {last_error}; curl fallback: {exc}") from exc
 
 
-def load_cached_eastmoney_kline(name: str) -> pd.DataFrame | None:
-    cache_path = RAW_DATA / f"{name}_eastmoney.csv"
-    if not cache_path.exists():
-        return None
-    frame = pd.read_csv(cache_path, parse_dates=["date"])
-    frame = frame.set_index("date").sort_index()
-    return frame
-
-
-def repair_ohlc(frame: pd.DataFrame, name: str) -> tuple[pd.DataFrame, int]:
-    required = [f"{name}_open", f"{name}_close", f"{name}_high", f"{name}_low"]
-    if not all(column in frame for column in required):
-        return frame, 0
-    repaired = frame.copy()
-    before_high = repaired[f"{name}_high"].copy()
-    before_low = repaired[f"{name}_low"].copy()
-    ohlc = repaired[required]
-    repaired[f"{name}_high"] = ohlc.max(axis=1)
-    repaired[f"{name}_low"] = ohlc.min(axis=1)
-    changed = ((before_high != repaired[f"{name}_high"]) | (before_low != repaired[f"{name}_low"])).sum()
-    return repaired, int(changed)
-
-
-def load_cached_csv(path: Path) -> pd.DataFrame:
-    if not path.exists():
-        return pd.DataFrame(index=pd.DatetimeIndex([], name="date"))
-    frame = pd.read_csv(path, parse_dates=["date"])
-    return frame.set_index("date").sort_index()
-
-
-def append_new_market_rows(
-    cached: pd.DataFrame,
-    fresh: pd.DataFrame,
-    *,
-    refresh_provisional_tail: bool = False,
-    published_provisional_tail: pd.Timestamp | None = None,
-) -> pd.DataFrame:
-    """Append new dates and optionally refresh only the still-provisional tail date."""
-    if cached.empty or fresh.empty:
-        return cached if fresh.empty else fresh
-    merged = cached.copy()
-    tail_date = cached.index.max()
-    if (
-        refresh_provisional_tail
-        and tail_date in fresh.index
-        and (
-            build_price_status(tail_date)["isFinal"] is False
-            or (
-                published_provisional_tail is not None
-                and tail_date.normalize() == published_provisional_tail.normalize()
-            )
-        )
-    ):
-        common_columns = cached.columns.intersection(fresh.columns)
-        merged.loc[tail_date, common_columns] = fresh.loc[tail_date, common_columns]
-    new_rows = fresh.loc[fresh.index > cached.index.max()].copy()
-    if new_rows.empty:
-        return merged
-    all_columns = merged.columns.union(new_rows.columns)
-    return pd.concat(
-        [merged.reindex(columns=all_columns), new_rows.reindex(columns=all_columns)]
-    ).sort_index()
-
-
-def published_provisional_tail_date() -> pd.Timestamp | None:
-    """Return the previously published mutable tail even after its session crosses settlement."""
-    if not PUBLISHED_LATEST.exists():
-        return None
-    try:
-        latest = json.loads(PUBLISHED_LATEST.read_text(encoding="utf-8"))
-        if latest.get("priceStatus", {}).get("isFinal") is False:
-            return pd.Timestamp(latest["asOf"])
-    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
-        return None
-    return None
-
-
 def fetch_gold_market_history() -> tuple[pd.DataFrame, str]:
     """Fetch current COMEX GC rows from the production Sina/AkShare endpoint."""
     import akshare as ak
 
+    if OFFLINE_MODE:
+        raise RuntimeError("No remote quotes during offline replay")
     fresh = ak.futures_foreign_hist(symbol="GC").copy()
     source = "AkShare/Sina COMEX gold continuous GC extension"
     fresh["date"] = pd.to_datetime(fresh["date"], errors="coerce")
-    fresh = fresh.dropna(subset=["date"]).set_index("date").sort_index()
+    fresh = fresh.set_index("date")
     keep = [column for column in ["open", "close", "high", "low", "volume", "amount"] if column in fresh]
     fresh = fresh[keep].rename(columns={column: f"gold_{column}" for column in keep})
     return fresh, source
 
 
-def fetch_fred_series(series_id: str, column_name: str) -> pd.DataFrame:
+def fetch_fred_series(series_id: str, column_name: str, since=None) -> pd.DataFrame:
     if OFFLINE_MODE:
         raise RuntimeError(f"offline mode: use cached FRED {series_id}")
-    url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
-    text = request_text(url, timeout=8, attempts=1)
+    # Avoid pulling decades of observations on every refresh. Include any missed sessions.
+    today = pd.Timestamp.now(tz=confirmed.TZ).tz_localize(None).normalize()
+    start = today.replace(day=1) - pd.offsets.MonthBegin(1)
+    if since is not None:
+        start = min(start, pd.Timestamp(since))
+    url = (
+        f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
+        f"&cosd={start.date()}&coed={today.date()}"
+    )
+    text = request_text(url, timeout=15, attempts=2)
     frame = pd.read_csv(StringIO(text))
-    date_column = "observation_date" if "observation_date" in frame.columns else frame.columns[0]
-    value_column = series_id if series_id in frame.columns else frame.columns[-1]
+    if "observation_date" not in frame or series_id not in frame:
+        raise RuntimeError(f"Unexpected FRED schema for {series_id}")
+    date_column, value_column = "observation_date", series_id
     frame = frame.rename(columns={date_column: "date", value_column: column_name})
     frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
     frame[column_name] = pd.to_numeric(frame[column_name].replace(".", np.nan), errors="coerce")
-    return frame[["date", column_name]].dropna(subset=["date"]).set_index("date").sort_index()
-
-
-def load_market_data() -> tuple[pd.DataFrame, dict[str, str]]:
-    """Load only the two data inputs consumed by the formal production strategy."""
-    sources: dict[str, str] = {}
-    cached_gold = load_cached_eastmoney_kline("gold")
-    if cached_gold is None:
-        cached_gold = pd.DataFrame()
-
-    gold = cached_gold
-    gold_refreshed = False
-    mutable_published_tail = published_provisional_tail_date()
-    if not OFFLINE_MODE:
-        try:
-            fresh_gold, live_source = fetch_gold_market_history()
-            gold = append_new_market_rows(
-                cached_gold,
-                fresh_gold,
-                refresh_provisional_tail=True,
-                published_provisional_tail=mutable_published_tail,
-            )
-            gold_refreshed = bool(len(fresh_gold))
-        except Exception as exc:
-            if cached_gold.empty:
-                raise RuntimeError(
-                    f"COMEX gold data unavailable and no cache exists: {compact_error(str(exc))}"
-                ) from exc
-            live_source = ""
-    else:
-        live_source = ""
-
-    if gold.empty or "gold_close" not in gold:
-        raise RuntimeError(
-            "COMEX gold data is unavailable; refusing to substitute an asset with a different currency or unit"
-        )
-    gold, repaired_rows = repair_ohlc(gold, "gold")
-    gold.to_csv(RAW_DATA / "gold_eastmoney.csv")
-    if gold_refreshed:
-        sources["gold"] = (
-            "COMEX gold continuous history: Eastmoney 101.QO00Y cache extended/refreshed "
-            f"with {live_source}"
-        )
-    else:
-        sources["gold"] = "COMEX gold continuous history: cached Eastmoney 101.QO00Y"
-    if repaired_rows:
-        sources["gold"] += f"; OHLC repaired rows={repaired_rows}"
-
-    cash_path = RAW_DATA / "dgs3mo_cash_yield.csv"
-    cash_yield = load_cached_csv(cash_path)
-    cash_last = cash_yield["cash_yield_pct"].dropna().index.max() if len(cash_yield) else None
-    gold_last = gold["gold_close"].dropna().index.max()
-    cash_age_days = None if cash_last is None else int((gold_last.normalize() - cash_last.normalize()).days)
-    cash_refresh_due = cash_age_days is None or cash_age_days > 7
-    cash_refreshed = False
-    if not OFFLINE_MODE and cash_refresh_due:
-        try:
-            cash_yield = fetch_fred_series("DGS3MO", "cash_yield_pct")
-            cash_yield.to_csv(cash_path)
-            cash_refreshed = True
-        except Exception as exc:
-            if cash_yield.empty:
-                raise RuntimeError(
-                    f"FRED DGS3MO cash yield unavailable and no cache exists: {compact_error(str(exc))}"
-                ) from exc
-    if cash_yield.empty or "cash_yield_pct" not in cash_yield:
-        raise RuntimeError("Cash-yield history is required by the formal backtest")
-    sources["cash_yield"] = "FRED DGS3MO 3-month Treasury yield"
-    if not cash_refreshed:
-        sources["cash_yield"] += "; cached and refreshed only when older than 7 days"
-
-    gold_index = gold.loc[gold["gold_close"].notna()].index
-    cash_aligned = (
-        cash_yield.reindex(cash_yield.index.union(gold_index))
-        .sort_index()
-        .ffill()
-        .reindex(gold_index)
-    )
-    data = gold.reindex(gold_index).join(cash_aligned[["cash_yield_pct"]])
-    data = data.sort_index().replace([np.inf, -np.inf], np.nan)
-    data.attrs["raw_last_observed"] = {
-        "gold_close": str(gold["gold_close"].dropna().index.max().date()),
-        "cash_yield_pct": str(cash_yield["cash_yield_pct"].dropna().index.max().date()),
-    }
-    return data, sources
-
-
-def verify_data_quality(data: pd.DataFrame, sources: dict[str, str]) -> dict[str, Any]:
-    close = data["gold_close"]
-    invalid_ohlc = int(
-        (
-            (data["gold_high"] < data["gold_low"])
-            | (data["gold_high"] < data["gold_open"])
-            | (data["gold_high"] < close)
-            | (data["gold_low"] > data["gold_open"])
-            | (data["gold_low"] > close)
-        ).sum()
-    )
-    cash = data["cash_yield_pct"]
-    checks = {
-        "gold": {
-            "available": bool(close.notna().any()),
-            "source": sources["gold"],
-            "rows": int(close.notna().sum()),
-            "start": str(close.dropna().index.min().date()),
-            "end": str(close.dropna().index.max().date()),
-            "latestClose": float(close.dropna().iloc[-1]),
-            "missingClose": int(close.isna().sum()),
-            "invalidOhlcRows": invalid_ohlc,
-        },
-        "cash_yield": {
-            "available": bool(cash.notna().any()),
-            "source": sources["cash_yield"],
-            "rows": int(cash.notna().sum()),
-            "start": str(cash.dropna().index.min().date()),
-            "end": str(cash.dropna().index.max().date()),
-            "missingRows": int(cash.isna().sum()),
-        },
-    }
-    latest_date = data.index.max()
-    reference_date = max(latest_date.normalize(), pd.Timestamp.now().normalize())
-    raw_last_observed = data.attrs.get("raw_last_observed", {})
-    staleness_limits = {
-        "gold_close": 7,
-        "cash_yield_pct": 10,
-    }
-    raw_availability: dict[str, Any] = {}
-    stale_warnings: list[str] = []
-    for column, max_age_days in staleness_limits.items():
-        last_text = raw_last_observed.get(column)
-        if not last_text:
-            continue
-        last_date = pd.Timestamp(last_text)
-        age_days = int((reference_date - last_date).days)
-        stale = age_days < 0 or age_days > max_age_days
-        raw_availability[column] = {
-            "lastObserved": last_text,
-            "ageDays": age_days,
-            "maxAgeDays": max_age_days,
-            "stale": stale,
-        }
-        if stale:
-            if age_days < 0:
-                stale_warnings.append(f"{column} is future-dated by {-age_days} days")
-            else:
-                stale_warnings.append(f"{column} stale by {age_days} days")
-
-    ohlc_passed = invalid_ohlc == 0
-    critical_columns = ["gold_close", "cash_yield_pct"]
-    critical_stale = any(
-        column not in raw_availability or bool(raw_availability[column].get("stale", False))
-        for column in critical_columns
-    )
-    gold_source = sources.get("gold", "")
-    asset_identity_passed = any(
-        marker in gold_source
-        for marker in ["101.QO00Y", "COMEX", "GC extension"]
-    )
-    quality = {
-        "generatedAt": pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "referenceDate": str(reference_date.date()),
-        "passed": bool(ohlc_passed and not critical_stale and asset_identity_passed),
-        "assetIdentity": {
-            "expected": "COMEX gold continuous proxy in USD per troy ounce",
-            "source": gold_source,
-            "passed": asset_identity_passed,
-        },
-        "checks": checks,
-        "rawAvailability": raw_availability,
-        "staleWarnings": stale_warnings,
-    }
-    (LOCAL_LOGS / "data_quality_report.json").write_text(
-        json.dumps(quality, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    return quality
+    return frame[["date", column_name]].set_index("date")
 
 
 def compute_atr(frame: pd.DataFrame, prefix: str = "gold", window: int = 14) -> pd.Series:
@@ -527,12 +299,21 @@ def risk_position_size(
     atr: float,
     config: RiskConfig,
     risk_budget: float | None = None,
+    *,
+    cost_bps: float | None = None,
 ) -> float:
     """Cap portfolio loss at the configured fraction if the initial ATR stop is hit."""
     if not np.isfinite(entry_price) or entry_price <= 0 or not np.isfinite(atr) or atr <= 0:
         return 0.0
-    stop_risk_fraction = config.stop_atr_multiple * atr / entry_price
-    budget = config.max_single_loss if risk_budget is None else float(risk_budget)
+    cost = (config.realistic_cost_bps if cost_bps is None else cost_bps) / 10000
+    if not 0 <= cost < 1:
+        raise ValueError("Invalid sizing cost")
+    # Per unit loss on a fill at the planned stop is P - S + fee * (P + S).
+    distance = config.stop_atr_multiple * atr
+    stop_risk_fraction = (distance + cost * (entry_price + max(entry_price - distance, 0))) / entry_price
+    budget = (
+        config.max_single_loss if risk_budget is None else min(config.max_single_loss, float(risk_budget))
+    )
     risk_limited = budget / stop_risk_fraction if stop_risk_fraction > 0 else 0.0
     return float(max(0.0, min(config.max_position, config.max_leverage, risk_limited)))
 
@@ -541,7 +322,9 @@ def trend_risk_budget(row: Any, config: RiskConfig) -> float:
     if not config.dynamic_trend_risk_enabled:
         return config.max_single_loss
     ret_120 = row.get("ret_120", np.nan) if isinstance(row, pd.Series) else getattr(row, "ret_120", np.nan)
-    close = row.get("gold_close", np.nan) if isinstance(row, pd.Series) else getattr(row, "gold_close", np.nan)
+    close = (
+        row.get("gold_close", np.nan) if isinstance(row, pd.Series) else getattr(row, "gold_close", np.nan)
+    )
     sma_120 = row.get("sma_120", np.nan) if isinstance(row, pd.Series) else getattr(row, "sma_120", np.nan)
     strong = (
         np.isfinite(ret_120)
@@ -550,7 +333,9 @@ def trend_risk_budget(row: Any, config: RiskConfig) -> float:
         and ret_120 >= config.strong_trend_ret_120_threshold
         and close > sma_120
     )
-    return config.strong_trend_risk_budget if strong else config.normal_trend_risk_budget
+    return min(
+        config.max_single_loss, config.strong_trend_risk_budget if strong else config.normal_trend_risk_budget
+    )
 
 
 def build_features(data: pd.DataFrame, config: RiskConfig) -> pd.DataFrame:
@@ -573,9 +358,7 @@ def hmm_feature_columns(frame: pd.DataFrame, policy: str = "gold_core") -> list[
     if policy != "gold_core":
         raise ValueError(f"unknown HMM feature policy: {policy}")
     return [
-        column
-        for column in ["ret_20", "vol_20", "sma_gap_60", "drawdown_120"]
-        if column in frame.columns
+        column for column in ["ret_20", "vol_20", "sma_gap_60", "drawdown_120"] if column in frame.columns
     ]
 
 
@@ -698,6 +481,8 @@ def fit_hmm_walk_forward(
     feature_policy: str = "gold_core",
 ) -> tuple[Pipeline, dict[int, str], pd.DataFrame]:
     """Generate HMM states using only information available before each prediction block."""
+    if not frame.index.is_monotonic_increasing or not frame.index.is_unique or retrain_every_days <= 0:
+        raise ValueError("Invalid HMM calendar or retraining interval")
     initial_mask = pd.Series(frame.index <= initial_train_end, index=frame.index)
     fixed_feature_cols = [
         column
@@ -745,7 +530,7 @@ def fit_hmm_walk_forward(
     state_columns = list(initial_states.columns)
     result = initial_states.copy()
     result.loc[frame.index > initial_train_end, state_columns] = np.nan
-    start_pos = frame.index.get_indexer([initial_train_end], method="nearest")[0] + 1
+    start_pos = frame.index.searchsorted(initial_train_end, side="right")
 
     for pred_start in range(start_pos, len(frame.index), retrain_every_days):
         pred_end = min(pred_start + retrain_every_days, len(frame.index))
@@ -772,9 +557,8 @@ def fit_hmm_walk_forward(
 
 def primary_long_signal(frame: pd.DataFrame) -> pd.Series:
     """Return the single adopted 120-day trend entry regime."""
-    return (
-        (frame["gold_close"] > frame["sma_120"])
-        | ((frame["sma_20"] > frame["sma_60"]) & (frame["sma_60"] > frame["sma_120"]))
+    return (frame["gold_close"] > frame["sma_120"]) | (
+        (frame["sma_20"] > frame["sma_60"]) & (frame["sma_60"] > frame["sma_120"])
     )
 
 
@@ -843,7 +627,9 @@ def generate_signals(
         config.strong_trend_risk_budget,
         config.normal_trend_risk_budget if config.dynamic_trend_risk_enabled else config.max_single_loss,
     )
+    signal_frame["trend_risk_budget"] = signal_frame["trend_risk_budget"].clip(upper=config.max_single_loss)
     return signal_frame
+
 
 def backtest_next_open(
     signal_frame: pd.DataFrame,
@@ -852,27 +638,56 @@ def backtest_next_open(
     *,
     cost_bps: float | None = None,
     write_log: bool = True,
+    forward_mode: bool = False,
+    legacy_price_risk: bool = False,
 ) -> tuple[pd.DataFrame, dict[str, float]]:
+    """V1 next-open model. Forward mode requires an actual, timely decision."""
     bt = signal_frame.loc[test_mask].copy()
+    if not forward_mode and "market_open" in bt:
+        # Vendor-only rows can warm up features but cannot be sessions or fills.
+        bt = bt.loc[bt.market_open.notna()]
+    if bt.empty or not bt.index.is_unique or not bt.index.is_monotonic_increasing:
+        raise RuntimeError("Invalid simulation window")
+    if forward_mode:
+        clock = ["decision_at", "market_open", "market_close", "due_open_1", "due_1"]
+        if not set(clock).issubset(bt) or bt[clock].isna().any().any():
+            raise RuntimeError("Missing forward execution clock")
+        if not (
+            (bt.market_open < bt.market_close)
+            & (bt.market_close + confirmed.CLOSE_BUFFER <= bt.decision_at)
+            & (bt.market_close < bt.due_open_1)
+            & (bt.index < bt.due_1)
+        ).all():
+            raise RuntimeError("Invalid forward execution clock")
+    if "tb_accepted_event" in bt and not bt.tb_accepted_event.isin([True, False]).all():
+        raise ValueError("Missing or invalid entry signal")
     required_ohlc = ["gold_open", "gold_high", "gold_low", "gold_close"]
     missing_ohlc = [column for column in required_ohlc if column not in bt]
     if missing_ohlc:
         raise RuntimeError(f"Strict next-open backtest requires OHLC columns: {missing_ohlc}")
     if config.cash_yield_enabled and (
-        "cash_yield_pct" not in bt or bt["cash_yield_pct"].notna().sum() < 2
+        "cash_yield_pct" not in bt or not np.isfinite(bt["cash_yield_pct"]).all()
     ):
         raise RuntimeError("Cash-yield-enabled backtest requires point-in-time cash_yield_pct data")
+    # The five frozen exceptions keep the original high/low/close. Never invent an open.
+    isolated = (
+        bt.index.isin(pd.to_datetime(confirmed.BAD_OPENS))
+        & bt.get("quarantined_open", False)
+        & bt["gold_open"].isna()
+        & (not forward_mode)
+    )
     for column in required_ohlc:
         invalid_price = ~np.isfinite(bt[column]) | (bt[column] <= 0)
+        if column == "gold_open":
+            invalid_price &= ~isolated
         if invalid_price.any():
             bad_dates = ", ".join(str(date.date()) for date in bt.index[invalid_price][:5])
             label = "opening prices" if column == "gold_open" else f"{column} prices"
             raise RuntimeError(
                 f"Strict next-open backtest requires valid {label}; invalid dates: {bad_dates}"
             )
-    invalid_range = (
-        (bt["gold_high"] < bt[["gold_open", "gold_close", "gold_low"]].max(axis=1))
-        | (bt["gold_low"] > bt[["gold_open", "gold_close", "gold_high"]].min(axis=1))
+    invalid_range = (bt["gold_high"] < bt[["gold_open", "gold_close", "gold_low"]].max(axis=1)) | (
+        bt["gold_low"] > bt[["gold_open", "gold_close", "gold_high"]].min(axis=1)
     )
     if invalid_range.any():
         bad_dates = ", ".join(str(date.date()) for date in bt.index[invalid_range][:5])
@@ -892,6 +707,7 @@ def backtest_next_open(
     entry_price = np.nan
     entry_target_fraction = 0.0
     pending_entry_atr = np.nan
+    pending_stop = pending_profit = False
     pending_entry_risk_budget = config.max_single_loss
     pending_entry_target_override = np.nan
     pending_entry = False
@@ -902,6 +718,13 @@ def backtest_next_open(
     rows: list[dict[str, Any]] = []
     trading_cost_bps = config.realistic_cost_bps if cost_bps is None else float(cost_bps)
 
+    if not 0 <= trading_cost_bps < 10000:
+        raise ValueError("Trading costs must be finite and in [0, 10000) bps")
+    if legacy_price_risk and forward_mode:
+        raise ValueError("Price-only risk sizing is a historical comparison only")
+    sizing_cost = 0.0 if legacy_price_risk else trading_cost_bps
+    pending_at = None
+    pending_due = None
     for date, row in bt.iterrows():
         open_price = float(row["gold_open"])
         close_price = float(row["gold_close"])
@@ -909,19 +732,14 @@ def backtest_next_open(
         cash_interest = 0.0
         risk_free_return = 0.0
         applied_cash_yield_pct = np.nan
-        if (
-            previous_date is not None
-            and np.isfinite(previous_cash_yield_pct)
-        ):
+        if previous_date is not None and np.isfinite(previous_cash_yield_pct):
             calendar_days = max(int((pd.Timestamp(date) - previous_date).days), 0)
             applied_cash_yield_pct = max(
                 float(previous_cash_yield_pct) - config.cash_yield_haircut_bps / 100.0,
                 0.0,
             )
             if calendar_days > 0 and applied_cash_yield_pct > 0:
-                risk_free_return = (
-                    (1.0 + applied_cash_yield_pct / 100.0) ** (calendar_days / 365.0) - 1.0
-                )
+                risk_free_return = (1.0 + applied_cash_yield_pct / 100.0) ** (calendar_days / 365.0) - 1.0
                 if config.cash_yield_enabled and cash > 0:
                     cash_interest = cash * risk_free_return
                     cash += cash_interest
@@ -933,9 +751,24 @@ def backtest_next_open(
         exit_fill_price = np.nan
 
         cost_rate = trading_cost_bps / 10000
-        open_equity = cash + units * open_price
-
-        if pending_exit and units > 0:
+        known_open = np.isfinite(open_price)
+        due = row.get("due_1")
+        decision = row.get("decision_at")
+        timely = due is None or decision < row["due_open_1"]
+        filled_at = filled_open = None
+        if forward_mode and (pending_entry or pending_exit):
+            if date != pending_due or not pending_at < row["market_open"]:
+                raise RuntimeError("V1 order missing its scheduled opening or submitted too late")
+            filled_at, filled_open = pending_at.isoformat(), row["market_open"].isoformat()
+        # A missing target session expires a buy, never move it to a later print.
+        # Risk exits stay outstanding until the next usable opening.
+        entry_expired = pending_entry and (
+            not known_open or (pending_due is not None and date != pending_due)
+        )
+        if entry_expired:
+            pending_entry = False
+            filled_at = filled_open = None
+        if pending_exit and units > 0 and known_open:
             proceeds = units * open_price
             turnover += proceeds / equity_before if equity_before > 0 else 0.0
             cash += proceeds * (1 - cost_rate)
@@ -949,7 +782,7 @@ def backtest_next_open(
             exit_fill_price = open_price
             execution_actions.append("卖出")
 
-        if units > 0 and not pending_exit:
+        if units > 0 and not pending_exit and known_open:
             gap_stop = np.isfinite(stop_price) and open_price <= stop_price
             gap_profit = np.isfinite(take_profit_price) and open_price >= take_profit_price
             if gap_stop or gap_profit:
@@ -966,8 +799,8 @@ def backtest_next_open(
                 exit_fill_price = open_price
                 execution_actions.append("卖出")
 
-        open_equity = cash + units * open_price
-        drawdown_before = open_equity / risk_peak - 1
+        open_equity = cash + units * open_price if known_open else equity_before
+        drawdown_before = open_equity / risk_peak - 1 if known_open else 0.0
         drawdown_scale = 1.0
         if hard_drawdown_cooldown == 0 and drawdown_before <= -config.max_drawdown_hard:
             hard_drawdown_cooldown = config.hard_drawdown_cooldown_days
@@ -978,7 +811,7 @@ def backtest_next_open(
                 risk_peak = max(open_equity, 1e-12)
         elif drawdown_before <= -config.max_drawdown_soft:
             drawdown_scale = config.live_soft_drawdown_position
-        if units > 0 and drawdown_scale < 1.0:
+        if known_open and units > 0 and drawdown_scale < 1.0:
             target_notional_after_drawdown = entry_target_fraction * drawdown_scale * open_equity
             current_notional = units * open_price
             reduction_notional = max(0.0, current_notional - target_notional_after_drawdown)
@@ -998,7 +831,13 @@ def backtest_next_open(
                     stop_price = np.nan
                     take_profit_price = np.nan
                     hmm_exit_streak = 0
-        if pending_entry and units <= 0 and drawdown_scale > 0:
+        if pending_entry and pending_stop and config.stop_atr_multiple * pending_entry_atr > open_price:
+            entry_expired = True
+            pending_entry = False
+            filled_at = filled_open = None
+        if pending_entry and (not known_open or drawdown_scale <= 0):
+            filled_at = filled_open = None
+        if known_open and pending_entry and units <= 0 and drawdown_scale > 0:
             if np.isfinite(pending_entry_target_override):
                 base_target_fraction = float(pending_entry_target_override)
             else:
@@ -1007,6 +846,7 @@ def backtest_next_open(
                     pending_entry_atr,
                     config,
                     pending_entry_risk_budget,
+                    cost_bps=sizing_cost,
                 )
             base_target_fraction = min(
                 config.max_position,
@@ -1023,25 +863,24 @@ def backtest_next_open(
             entry_target_fraction = base_target_fraction if units > 0 else 0.0
             entry_fill_price = open_price if units > 0 else np.nan
             cash -= notional + entry_cost
+            # A fully funded purchase may leave a negative one-ulp residue.
+            if abs(cash) <= 4 * math.ulp(available_equity):
+                cash = 0.0
             turnover += notional / equity_before if equity_before > 0 else 0.0
             execution_actions.append("买入")
             if np.isfinite(pending_entry_atr):
                 stop_price = (
-                    open_price - config.stop_atr_multiple * pending_entry_atr
-                    if bool(row.get("atr_stop_enabled", config.atr_stop_enabled))
-                    else np.nan
+                    open_price - config.stop_atr_multiple * pending_entry_atr if pending_stop else np.nan
                 )
                 take_profit_price = (
-                    open_price + config.profit_atr_multiple * pending_entry_atr
-                    if bool(row.get("atr_profit_enabled", config.atr_profit_enabled))
-                    else np.nan
+                    open_price + config.profit_atr_multiple * pending_entry_atr if pending_profit else np.nan
                 )
 
         if units > 0:
             hit_stop = np.isfinite(stop_price) and float(row["gold_low"]) <= stop_price
             hit_profit = np.isfinite(take_profit_price) and float(row["gold_high"]) >= take_profit_price
             if hit_stop:
-                end_price = stop_price
+                end_price = stop_price if known_open else float(row["gold_low"])
                 exit_reason = "atr_stop"
             elif hit_profit:
                 end_price = take_profit_price
@@ -1062,7 +901,13 @@ def backtest_next_open(
                 execution_actions.append("卖出")
 
         equity = cash + units * close_price
-        if cash < -1e-10 or units < -1e-12 or units * close_price > equity + 1e-9:
+        if not (
+            math.isfinite(equity)
+            and equity > 0
+            and cash >= 0
+            and units >= 0
+            and units * close_price <= equity
+        ):
             raise RuntimeError(
                 f"Long-only cash accounting invariant failed on {date}: cash={cash}, units={units}, equity={equity}"
             )
@@ -1072,6 +917,7 @@ def backtest_next_open(
         if hard_drawdown_cooldown == 0:
             risk_peak = max(risk_peak, equity)
         pending_entry = False
+        deferred_exit = pending_exit and not known_open and units > 0
         pending_exit = False
         pending_exit_reason = ""
         pending_entry_target_override = np.nan
@@ -1085,21 +931,33 @@ def backtest_next_open(
             hmm_exit_enabled = bool(row.get("hmm_exit_enabled", config.hmm_exit_enabled))
             hmm_exit_streak = hmm_exit_streak + 1 if hmm_exit_enabled and hmm_exit_setup else 0
             hmm_exit = hmm_exit_enabled and hmm_exit_streak >= config.hmm_exit_confirmation_days
-            pending_exit = bool(hmm_exit)
-            if hmm_exit:
+            pending_exit = bool(hmm_exit or deferred_exit)
+            if pending_exit:
                 pending_exit_reason = "next_open_hmm_exit"
         else:
             target_override = float(row.get("target_position_override", np.nan))
-            entry_ready = np.isfinite(row.get("atr", np.nan)) or np.isfinite(target_override)
+            atr = float(row.get("atr", np.nan))
+            entry_ready = (
+                np.isfinite(atr) and atr > 0 and (np.isnan(target_override) or 0 < target_override <= 1)
+            )
         entry_signal = units <= 0 and bool(row.get("tb_accepted_event", False)) and entry_ready
         entry_blocked_by_drawdown = bool(entry_signal and hard_drawdown_cooldown > 0)
         if entry_signal and not entry_blocked_by_drawdown:
             pending_entry = True
-            pending_entry_atr = float(row.get("atr", np.nan))
+            pending_entry_atr = atr
+            pending_stop = bool(row.get("atr_stop_enabled", config.atr_stop_enabled))
+            pending_profit = bool(row.get("atr_profit_enabled", config.atr_profit_enabled))
             pending_entry_risk_budget = trend_risk_budget(row, config)
             pending_entry_target_override = target_override
             pending_entry_drawdown_scale = drawdown_scale if drawdown_scale > 0 else 1.0
 
+        missed_signal = not timely and (pending_entry or pending_exit)
+        if missed_signal:
+            pending_entry = pending_exit = False
+            pending_exit_reason = ""
+        has_order = pending_entry or pending_exit
+        pending_at = decision if has_order else None
+        pending_due = due if has_order else None
         position = units * close_price / equity if units > 0 and equity > 0 else 0.0
         if position < -1e-12 or position > 1.0 + 1e-9:
             raise RuntimeError(f"Long-only unlevered position invariant failed on {date}: {position}")
@@ -1107,7 +965,7 @@ def backtest_next_open(
         if pending_entry:
             if np.isfinite(pending_entry_target_override):
                 desired_position = (
-                    min(1.0, max(0.0, pending_entry_target_override))
+                    min(config.max_position, config.max_leverage, pending_entry_target_override)
                     * pending_entry_drawdown_scale
                 )
             else:
@@ -1117,6 +975,7 @@ def backtest_next_open(
                         pending_entry_atr,
                         config,
                         pending_entry_risk_budget,
+                        cost_bps=sizing_cost,
                     )
                     * pending_entry_drawdown_scale
                 )
@@ -1165,6 +1024,19 @@ def backtest_next_open(
                 "exit_reason": exit_reason,
                 "pending_exit_reason": pending_exit_reason,
                 "pending_entry": pending_entry,
+                "pending_reduce": False,
+                "order_date": str(pending_due.date()) if pending_due is not None else None,
+                "order_open_at": row["due_open_1"].isoformat() if has_order and due is not None else None,
+                "order_limit": None,
+                "order_at": pending_at.isoformat() if pending_at is not None else None,
+                "filled_order_at": filled_at,
+                "filled_open_at": filled_open,
+                "decision_timely": bool(timely),
+                "missed_signal": bool(missed_signal),
+                "entry_expired": bool(entry_expired),
+                "peak": peak,
+                "risk_peak": risk_peak,
+                "hmm_streak": hmm_exit_streak,
                 "pending_exit": pending_exit,
                 "entry_blocked_by_drawdown": entry_blocked_by_drawdown,
                 "guide": guide,
@@ -1181,38 +1053,42 @@ def backtest_next_open(
             previous_cash_yield_pct = current_cash_yield
     live = pd.DataFrame(rows).set_index("date")
     live["benchmark_equity"] = (1 + live["benchmark_ret"].fillna(0)).cumprod()
+    if write_log:
+        live.to_csv(LOCAL_LOGS / "gold_live_execution_v1.csv", encoding="utf-8-sig")
+    return live, metrics_for(
+        live, trading_cost_bps, "v1-price-risk" if legacy_price_risk else EXECUTION_ENGINE_VERSION
+    )
+
+
+def metrics_for(live, trading_cost_bps, model=EXECUTION_ENGINE_VERSION):
     days = max(len(live), 1)
     total_return = live["equity"].iloc[-1] - 1
     benchmark_return = live["benchmark_equity"].iloc[-1] - 1
     annual_return = live["equity"].iloc[-1] ** (252 / days) - 1
-    annual_vol = live["strategy_ret"].std() * math.sqrt(252)
+    annual_vol = live["strategy_ret"].std() * math.sqrt(252) if days > 1 else 0.0
     excess_ret = live["strategy_ret"] - live["risk_free_return"]
     sharpe = (
         excess_ret.mean() / excess_ret.std() * math.sqrt(252)
         if excess_ret.std() and np.isfinite(excess_ret.std())
         else 0.0
     )
-    active_days = float((live["position"] > 0).mean())
-    win_days = live.loc[live["strategy_ret"] != 0, "strategy_ret"]
+    active_days = float(((live["position"] > 0) | (live["turnover"] > 0)).mean())
+    win_days = live.loc[(live["position"] > 0) | (live["turnover"] > 0), "strategy_ret"]
     downside = excess_ret.clip(upper=0)
-    downside_vol = downside.std() * math.sqrt(252)
-    sortino = (
-        excess_ret.mean() * 252 / downside_vol
-        if downside_vol and np.isfinite(downside_vol)
-        else 0.0
-    )
+    downside_vol = math.sqrt((downside**2).mean() * 252)
+    sortino = excess_ret.mean() * 252 / downside_vol if downside_vol and np.isfinite(downside_vol) else 0.0
     max_drawdown = float(live["drawdown"].min())
     calmar = annual_return / abs(max_drawdown) if max_drawdown < 0 else 0.0
     benchmark_drawdown = live["benchmark_equity"] / live["benchmark_equity"].cummax() - 1
-    benchmark_vol = live["benchmark_ret"].std() * math.sqrt(252)
+    benchmark_vol = live["benchmark_ret"].std() * math.sqrt(252) if days > 1 else 0.0
     benchmark_excess_ret = live["benchmark_ret"] - live["risk_free_return"]
     benchmark_sharpe = (
         benchmark_excess_ret.mean() / benchmark_excess_ret.std() * math.sqrt(252)
-        if benchmark_excess_ret.std()
+        if days > 1 and benchmark_excess_ret.std()
         else 0.0
     )
     metrics = {
-        "execution_model": "t_close_signal_t_plus_1_open_with_intraday_atr_fills",
+        "execution_model": model,
         "cost_bps": trading_cost_bps,
         "sharpe_definition": "annualized_excess_return_over_lagged_haircut_cash_yield",
         "total_return": float(total_return),
@@ -1230,14 +1106,13 @@ def backtest_next_open(
         "daily_win_rate_when_active": float((win_days > 0).mean()) if len(win_days) else 0.0,
         "test_trades": int((live["turnover"] > 0).sum()),
         "entries": int(live["execution_action"].str.contains("买入").sum()),
-        "exits": int(live["execution_action"].str.contains("卖出").sum()),
+        "exits": int((live["exit_fill_price"].notna() & live["units"].eq(0)).sum()),
+        "reductions": int(live["execution_action"].str.contains("减仓").sum()),
         "turnover": float(live["turnover"].sum()),
         "drawdown_scaled_days": int((live["drawdown_scale"] < 1).sum()),
         "cash_interest_earned": float(live["cash_interest"].sum()),
     }
-    if write_log:
-        live.to_csv(LOCAL_LOGS / "gold_live_execution.csv", encoding="utf-8-sig")
-    return live, metrics
+    return metrics
 
 
 def build_yearly_backtest_report(
@@ -1253,7 +1128,7 @@ def build_yearly_backtest_report(
         benchmark_ret = subset["benchmark_ret"].fillna(0)
         equity = (1 + strategy_ret).cumprod()
         benchmark = (1 + benchmark_ret).cumprod()
-        drawdown = equity / equity.cummax() - 1
+        drawdown = equity / equity.cummax().clip(lower=1) - 1
         volatility = excess_ret.std()
         rows.append(
             {
@@ -1261,7 +1136,9 @@ def build_yearly_backtest_report(
                 "cost_bps": float(cost_bps),
                 "total_return": float(equity.iloc[-1] - 1),
                 "benchmark_return": float(benchmark.iloc[-1] - 1),
-                "sharpe": float(excess_ret.mean() / volatility * math.sqrt(252)) if volatility else 0.0,
+                "sharpe": float(excess_ret.mean() / volatility * math.sqrt(252))
+                if np.isfinite(volatility) and volatility
+                else 0.0,
                 "max_drawdown": float(drawdown.min()),
                 "average_position": float(subset["position"].mean()),
                 "turnover": float(subset["turnover"].sum()),
@@ -1280,10 +1157,14 @@ def moving_block_bootstrap_summary(
 ) -> dict[str, Any]:
     """Quantify path uncertainty without treating shuffled daily returns as independent."""
     returns = backtest_frame["strategy_ret"].fillna(0.0).to_numpy(dtype=float)
-    risk_free_returns = backtest_frame.get(
-        "risk_free_return",
-        pd.Series(0.0, index=backtest_frame.index),
-    ).fillna(0.0).to_numpy(dtype=float)
+    risk_free_returns = (
+        backtest_frame.get(
+            "risk_free_return",
+            pd.Series(0.0, index=backtest_frame.index),
+        )
+        .fillna(0.0)
+        .to_numpy(dtype=float)
+    )
     if len(returns) < block_length:
         raise RuntimeError("Backtest is too short for the configured moving-block bootstrap")
     rng = np.random.default_rng(seed)
@@ -1294,14 +1175,14 @@ def moving_block_bootstrap_summary(
     max_drawdowns = np.empty(simulations)
     for simulation in range(simulations):
         starts = rng.integers(0, max_start + 1, size=blocks_needed)
-        sample_indices = np.concatenate(
-            [np.arange(start, start + block_length) for start in starts]
-        )[: len(returns)]
+        sample_indices = np.concatenate([np.arange(start, start + block_length) for start in starts])[
+            : len(returns)
+        ]
         sample = returns[sample_indices]
         sample_risk_free = risk_free_returns[sample_indices]
         sample_excess = sample - sample_risk_free
         equity = np.cumprod(1.0 + sample)
-        drawdown = equity / np.maximum.accumulate(equity) - 1.0
+        drawdown = equity / np.maximum(1, np.maximum.accumulate(equity)) - 1.0
         volatility = sample_excess.std(ddof=1)
         total_returns[simulation] = equity[-1] - 1.0
         sharpes[simulation] = (
@@ -1407,147 +1288,138 @@ def overlay_execution_state(
     return out
 
 
-def formal_strategy_fingerprint(config: RiskConfig) -> str:
-    formal_functions = [
-        risk_position_size,
-        trend_risk_budget,
-        build_features,
-        fit_hmm,
-        fit_hmm_walk_forward,
-        primary_long_signal,
-        make_cusum_events,
-        make_meta_events,
-        generate_signals,
-        backtest_next_open,
-    ]
-    formal_source = "\n\n".join(inspect.getsource(function) for function in formal_functions)
-    payload = {
-        "strategyVersion": FORMAL_STRATEGY_VERSION,
-        "executionEngineVersion": EXECUTION_ENGINE_VERSION,
-        "config": asdict(config),
-        "formalLogicSha256": hashlib.sha256(formal_source.encode("utf-8")).hexdigest(),
-    }
-    encoded = json.dumps(json_safe(payload), ensure_ascii=False, sort_keys=True).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+def formal_strategy_fingerprint(config):
+    digest = hashlib.sha256(json.dumps(asdict(config), sort_keys=True).encode())
+    for path in (
+        Path(__file__),
+        Path(confirmed.__file__),
+        ROOT / "research/requirements.txt",
+    ):
+        digest.update(path.read_bytes())
+    for line in (ROOT / "research/requirements.txt").read_text().splitlines():
+        name, pinned = line.split("==")
+        if version(name) != pinned:
+            raise RuntimeError(f"{name} must be {pinned} for reproducible replay")
+    return digest.hexdigest()
 
 
-def update_forward_ledger(
-    execution_frame: pd.DataFrame,
-    config: RiskConfig,
-    price_status: dict[str, Any],
-) -> dict[str, Any]:
-    """Validate immutable forward records and append only completed trading days.
+def load_ledger(config):
+    legacy = PUBLIC_DATA / "gold_forward_ledger.json"
+    if hashlib.sha256(legacy.read_bytes()).hexdigest() != LEGACY_SHA:
+        raise RuntimeError("V1 archive changed")
+    path = PUBLIC_DATA / LEDGER_NAME
+    expected = dict(
+        strategyVersion=FORMAL_STRATEGY_VERSION,
+        executionEngineVersion=EXECUTION_ENGINE_VERSION,
+        configFingerprint=formal_strategy_fingerprint(config),
+        start=config.forward_holdout_start_date,
+        seedSha256=confirmed.SEED_SHA,
+        appendOnly=True,
+    )
+    if not path.exists():
+        if (PUBLIC_DATA / "gold_research_latest.json").exists() and json.loads(
+            (PUBLIC_DATA / "gold_research_latest.json").read_text()
+        ).get("schemaVersion") == 2:
+            raise RuntimeError("Missing V2 ledger")
+        return dict(**expected, records=[])
+    actual = json.loads(path.read_text())
+    for key, value in expected.items():
+        if actual.get(key) != value:
+            raise RuntimeError(f"V2 {key} changed, create a new version")
+    previous = json.loads((PUBLIC_DATA / "gold_research_latest.json").read_text())
+    if previous["forwardHoldoutMetrics"]["days"] != len(actual["records"]):
+        raise RuntimeError("Forward ledger count drift")
+    if previous["forwardHoldoutMetrics"].get("ledger_sha256") != ledger_hash(actual):
+        raise RuntimeError("Published forward checksum mismatch")
+    return actual
 
-    Published values stay frozen. Market-data providers can revise a previously
-    published daily bar, while FRED can publish a missing Treasury observation
-    after a record was created. A fresh runner may therefore recompute market and
-    accounting values differently. The strategy fingerprint and decision fields
-    below still detect genuine execution-logic drift without rewriting the ledger.
-    """
-    ensure_dirs()
-    fingerprint = formal_strategy_fingerprint(config)
-    forward_start = pd.Timestamp(config.forward_holdout_start_date)
-    candidate_frame = execution_frame.loc[execution_frame.index >= forward_start]
-    if price_status["isFinal"] is False:
-        provisional_date = pd.Timestamp(price_status["sessionDate"])
-        candidate_frame = candidate_frame.loc[candidate_frame.index < provisional_date]
-    candidate_records: list[dict[str, Any]] = []
-    for date, row in candidate_frame.iterrows():
-        candidate_records.append(
-            {
-                "date": str(pd.Timestamp(date).date()),
-                "strategyReturn": float(row["strategy_ret"]),
-                "benchmarkReturn": float(row["benchmark_ret"]),
-                "position": float(row["position"]),
-                "recommendedPosition": float(row["desired_position"]),
-                "turnover": float(row["turnover"]),
-                "cashInterest": float(row.get("cash_interest", 0.0)),
-                "executionAction": str(row["execution_action"]),
-                "guide": str(row["guide"]),
-                "pendingEntry": bool(row["pending_entry"]),
-                "pendingExit": bool(row["pending_exit"]),
-            }
-        )
 
-    ledger = {
-        "strategyVersion": FORMAL_STRATEGY_VERSION,
-        "executionEngineVersion": EXECUTION_ENGINE_VERSION,
-        "configFingerprint": fingerprint,
-        "start": config.forward_holdout_start_date,
-        "appendOnly": True,
-        "records": [],
-    }
-    if FORWARD_LEDGER.exists():
-        existing = json.loads(FORWARD_LEDGER.read_text(encoding="utf-8"))
-        for key in ["strategyVersion", "executionEngineVersion", "start"]:
-            if existing.get(key) != ledger[key]:
-                raise RuntimeError(
-                    f"Forward ledger {key} changed; create a new declared strategy version instead of rewriting history"
-                )
-        if existing.get("appendOnly") is not True or not isinstance(existing.get("records"), list):
-            raise RuntimeError("Forward ledger schema is invalid")
-        if existing.get("configFingerprint") != fingerprint:
-            if existing["records"]:
-                raise RuntimeError(
-                    "Forward ledger configFingerprint changed; create a new declared strategy version instead of rewriting history"
-                )
-            existing["configFingerprint"] = fingerprint
-        ledger = existing
+def ledger_hash(ledger):
+    payload = json.dumps(ledger, ensure_ascii=False, allow_nan=False, sort_keys=True)
+    return hashlib.sha256(payload.encode()).hexdigest()
 
-    existing_by_date = {record["date"]: record for record in ledger["records"]}
-    candidate_by_date = {record["date"]: record for record in candidate_records}
-    frozen_published_fields = {
-        "strategyReturn",
-        "benchmarkReturn",
-        "position",
-        "recommendedPosition",
-        "turnover",
-        "cashInterest",
-    }
-    for date, existing_record in existing_by_date.items():
-        candidate_record = candidate_by_date.get(date)
-        if candidate_record is None:
-            raise RuntimeError(f"Forward ledger date {date} disappeared from the recomputed execution history")
-        for key, expected in existing_record.items():
-            if key in frozen_published_fields:
-                continue
-            actual = candidate_record.get(key)
-            if isinstance(expected, (int, float)) and not isinstance(expected, bool):
-                if not np.isfinite(float(actual)) or abs(float(actual) - float(expected)) > 1e-10:
-                    raise RuntimeError(f"Forward ledger history changed on {date}: {key}")
-            elif actual != expected:
-                raise RuntimeError(f"Forward ledger history changed on {date}: {key}")
 
-    last_existing_date = max(existing_by_date, default="")
-    missing_historical = [
-        record["date"]
-        for record in candidate_records
-        if record["date"] not in existing_by_date and record["date"] <= last_existing_date
-    ]
-    if missing_historical:
-        raise RuntimeError(f"Forward ledger has non-append gaps: {missing_historical[:3]}")
-    new_records = [record for record in candidate_records if record["date"] > last_existing_date]
-    ledger["records"].extend(new_records)
-    write_json_atomic(FORWARD_LEDGER, ledger, indent=2)
-
+def replay_ledger(ledger, additions, signals, config):
+    """Rebuild from immutable inputs, verifying every recorded state before appending."""
     records = ledger["records"]
-    strategy_returns = pd.Series([record["strategyReturn"] for record in records], dtype=float)
-    benchmark_returns = pd.Series([record["benchmarkReturn"] for record in records], dtype=float)
-    return {
-        "start": config.forward_holdout_start_date,
-        "end": records[-1]["date"] if records else None,
-        "days": int(len(records)),
-        "total_return": float((1.0 + strategy_returns).prod() - 1.0) if records else 0.0,
-        "benchmark_return": float((1.0 + benchmark_returns).prod() - 1.0) if records else 0.0,
-        "average_position": (
-            float(np.mean([record["position"] for record in records])) if records else 0.0
-        ),
-        "trade_days": int(sum(record["turnover"] > 0 for record in records)),
-        "append_only": True,
-        "strategy_version": FORMAL_STRATEGY_VERSION,
-        "execution_engine_version": EXECUTION_ENGINE_VERSION,
-        "config_fingerprint": fingerprint,
-    }
+    all_rows = records + additions
+    forward = signals.loc[config.forward_holdout_start_date :].copy()
+    if list(forward.index.strftime("%Y-%m-%d")) != [item["date"] for item in all_rows]:
+        raise RuntimeError("Ledger session mismatch")
+    if forward.empty:
+        return None
+    for item, (date, bar) in zip(all_rows, forward.iterrows()):
+        fetched = pd.Timestamp(item["fetchedAt"])
+        if (
+            pd.isna(fetched)
+            or fetched.tzinfo is None
+            or pd.isna(bar.market_close)
+            or pd.isna(bar.decision_at)
+            or fetched < bar.market_close + confirmed.CLOSE_BUFFER
+            or bar.decision_at < fetched
+        ):
+            raise RuntimeError("Unverified close or decision time")
+    live, _ = backtest_next_open(
+        forward,
+        forward.index >= pd.Timestamp(config.forward_holdout_start_date),
+        config,
+        write_log=False,
+        forward_mode=True,
+    )
+    original_count = len(records)
+    for i, (date, row) in enumerate(live.iterrows()):
+        bar = forward.loc[date]
+        saved = all_rows[i]
+        fields = dict(
+            date=saved["date"],
+            input=saved["input"],
+            fetchedAt=saved["fetchedAt"],
+            decisionAt=bar.decision_at.isoformat(),
+            marketOpen=bar.market_open.isoformat(),
+            barEnd=bar.market_close.isoformat(),
+            marketState=bar.market_state,
+            event=bool(bar.tb_accepted_event),
+            atr=round(float(bar.atr), 9),
+            backfilled=not bool(row.decision_timely),
+            state=json_safe(row.to_dict()),
+        )
+        if i < original_count:
+            for k, v in fields.items():
+                if k != "state" and saved.get(k) != v:
+                    raise RuntimeError(f"Frozen {k} drift on {date}")
+            if fields["state"].keys() != saved["state"].keys():
+                raise RuntimeError("State schema changed")
+            for k, v in fields["state"].items():
+                old = saved["state"][k]
+                if (
+                    isinstance(v, float)
+                    and isinstance(old, (float, int))
+                    and math.isclose(v, old, rel_tol=1e-11, abs_tol=1e-12)
+                ):
+                    continue
+                if old != v:
+                    raise RuntimeError(f"Frozen state drift on {date}: {k}")
+        else:
+            records.append(fields)
+    return live
+
+
+def forward_summary(ledger):
+    records = ledger["records"]
+    return dict(
+        ledger_sha256=ledger_hash(ledger),
+        strategy_version=ledger["strategyVersion"],
+        config_fingerprint=ledger["configFingerprint"],
+        start=ledger["start"],
+        end=records[-1]["date"] if records else None,
+        days=len(records),
+        total_return=records[-1]["state"]["equity"] - 1 if records else 0.0,
+        benchmark_return=records[-1]["state"]["benchmark_equity"] - 1 if records else 0.0,
+        trade_days=sum(r["state"]["turnover"] > 0 for r in records),
+        backfilled_days=sum(r["backfilled"] for r in records),
+        missed_signals=sum(r["state"]["missed_signal"] for r in records),
+        append_only=True,
+    )
 
 
 def build_outputs(
@@ -1564,7 +1436,6 @@ def build_outputs(
     config: RiskConfig,
     price_status: dict[str, Any],
 ) -> None:
-    ensure_dirs()
 
     log_columns = [
         "gold_close",
@@ -1613,9 +1484,15 @@ def build_outputs(
     )
 
     latest_json = {
+        "schemaVersion": 2,
+        "strategy": ACTIVE_STRATEGY,
+        "orderOpenAt": latest.get("order_open_at"),
+        "pendingReduce": bool(latest["pending_reduce"]),
+        "orderDate": latest.get("order_date"),
+        "orderLimit": latest.get("order_limit"),
         "asOf": str(latest.name.date()),
         "asset": "COMEX 黄金连续合约 QO00Y/GC proxy",
-        "assetDetail": "东方财富 101.QO00Y 缓存为历史主序列；AkShare/Sina COMEX GC 同资产族序列负责日常延伸和盘中尾部刷新",
+        "assetDetail": "历史为东方财富 101.QO00Y，2026-07-13 起使用 AkShare/Sina GC。盘中报价单独展示。",
         "price": float(latest["gold_close"]),
         "priceStatus": price_status,
         "dailyChange": float(latest["gold_close"] / previous["gold_close"] - 1),
@@ -1647,25 +1524,12 @@ def build_outputs(
         "sources": sources,
         "dataQuality": data_quality,
         "notes": [
-            "每日生产流水线只加载正式策略实际消费的 COMEX 黄金 OHLC 与 FRED DGS3MO 现金收益率；早期研究用宏观、持仓和 ETF 数据源已移出生产路径。",
-            "黄金历史沿用 101.QO00Y 缓存，并用 AkShare/Sina COMEX GC 同资产族序列更新最新日期；不允许回退到不同币种或交易场所的黄金资产。",
-            "DGS3MO 缓存不超过 7 天时不重复请求 FRED，超过 10 天则无法通过网站发布质量门。",
-            "正式算法只运行已采纳的趋势、CUSUM、ATR 和 walk-forward HMM 规则，不包含候选策略或分类预测路径。",
-            "网站持仓、止损、止盈和待执行动作统一来自正式次日开盘执行账本，不再使用独立的收盘成交状态机。",
-            "若最新交易日尚未收盘，网站使用程序运行时取得的最新价格计算当日模型快照，并明确标注为盘中数据；前瞻账本仍只记录已结束交易日。",
-            f"HMM 固定使用初始训练期可用的 {config.hmm_feature_policy} 特征集合，后续重训不允许因数据源变长而改变模型维度。",
-            f"训练和验证截止日已经冻结；{config.forward_holdout_start_date} 之后的新数据作为 forward holdout，不回流到历史参数选择。",
-            f"HMM 使用 expanding walk-forward，并约每 {config.hmm_retrain_every_days} 个交易日重训一次，所有状态概率只使用当时可得数据。",
-            f"入场仓位按 ATR 止损距离缩放：普通趋势风险预算 {config.normal_trend_risk_budget:.0%}，120 日收益达到 {config.strong_trend_ret_120_threshold:.0%} 的强趋势预算 {config.strong_trend_risk_budget:.0%}；隔夜跳空可能使实际损失超过计划值。",
-            "实盘模拟使用 t 日收盘信号、t+1 日开盘成交、盘中 ATR 障碍、买卖两侧各自计入交易成本，并应用回撤降仓约束。",
-            "网站主回测采用次日开盘事件驱动口径；盘中障碍按障碍价成交，隔夜跳空穿越障碍按开盘价成交。",
-            "部分仓位回测使用现金与黄金持仓单位逐日盯市，不假设开盘免费再平衡。",
-            f"未投资现金按上一可得日 FRED DGS3MO 三个月美债收益率计息，并保守扣减 {config.cash_yield_haircut_bps:.0f}bps；现金利息与黄金择时收益分开披露。",
-            f"HMM 退出需要熊市/恐慌且跌破 60 日均线连续确认 {config.hmm_exit_confirmation_days} 天。",
-            "研究结果不构成投资建议。",
+            "V1 使用经收盘后重取的日线。盘中报价仅供参考。止损预算含买卖费用，跳空仍可能超出预算。",
+            "V1 按下一交易日开盘价计算仓位和模拟成交。前瞻若晚于开盘才生成信号，不追溯成交。",
+            "历史为混合连续价格代理，未计真实逐合约换月与保证金。",
+            "开发历史截至 2026-12-11。V1 恢复后从空仓独立记录，原 75 日账本保持封存。",
         ],
     }
-    write_json_atomic(PUBLIC_DATA / "gold_research_latest.json", latest_json, indent=2)
 
     price_columns = [
         "gold_close",
@@ -1679,6 +1543,7 @@ def build_outputs(
         "desired_position",
         "pending_entry",
         "pending_exit",
+        "pending_reduce",
         "entry_blocked_by_drawdown",
         "guide",
         "atr_stop",
@@ -1696,6 +1561,7 @@ def build_outputs(
             "desired_position": "recommendedPosition",
             "pending_entry": "pendingEntry",
             "pending_exit": "pendingExit",
+            "pending_reduce": "pendingReduce",
             "entry_blocked_by_drawdown": "riskHalted",
             "atr_stop": "atrStop",
             "tb_take_profit": "takeProfit",
@@ -1716,185 +1582,207 @@ def build_outputs(
         bt.replace({np.nan: None}).to_dict("records"),
     )
 
+    # Write the manifest last so a mixture of two refreshes cannot pass validation.
+    data_quality["fileSha256"] = {
+        name: hashlib.sha256((PUBLIC_DATA / name).read_bytes()).hexdigest()
+        for name in (LEDGER_NAME, "gold_price_series.json", "gold_backtest.json")
+    }
+    write_json_atomic(PUBLIC_DATA / "gold_research_latest.json", latest_json, indent=2)
 
-def run_pipeline() -> dict[str, Any]:
-    ensure_dirs()
-    config = RiskConfig()
-    market_data, sources = load_market_data()
-    data_quality = verify_data_quality(market_data, sources)
-    features = build_features(market_data, config)
-    features = features.replace([np.inf, -np.inf], np.nan)
 
-    usable = features.dropna(subset=["gold_close"]).copy()
-    usable = usable.iloc[220:].copy()
-    train_end = pd.Timestamp(config.train_end_date)
-    validation_end = pd.Timestamp(config.validation_end_date)
-    if train_end not in usable.index or validation_end not in usable.index:
-        raise RuntimeError("Configured frozen train/validation split dates are not present in the gold dataset")
-    test_mask = features.index > validation_end
+def rates_for_update(ledger, fetched):
+    if ledger["records"]:
+        last = ledger["records"][-1]["input"]
+    else:
+        last = confirmed.seed().iloc[-1]
+    date = pd.Timestamp(last["yield_date"])
+    age = (fetched.tz_convert(confirmed.TZ).normalize().tz_localize(None) - date).days
+    if not 0 <= age <= 10:
+        return fetch_fred_series("DGS3MO", "cash_yield_pct", since=date), "fresh"
+    cached = pd.DataFrame({"cash_yield_pct": [float(last["cash_yield_pct"])]}, index=[date])
+    if age <= 7:
+        return cached, "frozen"
+    try:
+        return fetch_fred_series("DGS3MO", "cash_yield_pct", since=date), "fresh"
+    except RuntimeError:
+        return cached, "fallback"
 
-    _, state_mapping, state_frame = fit_hmm_walk_forward(
-        features,
-        train_end,
-        config.hmm_retrain_every_days,
-        config.hmm_feature_policy,
-    )
-    hmm_diagnostics = state_frame.attrs.get("hmm_diagnostics", [])
-    pd.DataFrame(hmm_diagnostics).to_csv(
-        LOCAL_LOGS / "gold_hmm_stability.csv",
-        index=False,
-        encoding="utf-8-sig",
-    )
-    features = features.join(state_frame)
 
-    signals = generate_signals(features, config)
-    backtest_frame, backtest_metrics = backtest_next_open(
-        signals,
-        test_mask,
-        config,
-        cost_bps=0.0,
-        write_log=False,
+def build_production(stage, ledger, config):
+    fetched = pd.Timestamp.now(tz="UTC")
+    if OFFLINE_MODE:
+        gold = rates = None
+        rate_source = "offline"
+    else:
+        gold, _ = fetch_gold_market_history()
+        rates, rate_source = rates_for_update(ledger, fetched)
+    market, additions, preview = confirmed.assemble(
+        ledger["records"], gold, rates, fetched, offline=OFFLINE_MODE
     )
-    _, net_5bps_metrics = backtest_next_open(
-        signals,
-        test_mask,
-        config,
-        cost_bps=5.0,
-        write_log=False,
+    features = build_features(market, config)
+    _, mapping, states = fit_hmm_walk_forward(
+        features, pd.Timestamp(config.train_end_date), config.hmm_retrain_every_days
     )
-    _, net_5bps_zero_cash_metrics = backtest_next_open(
-        signals,
-        test_mask,
-        replace(config, cash_yield_enabled=False),
-        cost_bps=5.0,
-        write_log=False,
-    )
-    live_execution_frame, live_execution_metrics = backtest_next_open(
-        signals,
-        test_mask,
-        config,
-        cost_bps=config.realistic_cost_bps,
-        write_log=True,
-    )
-    cost_stress: list[dict[str, float]] = []
-    for cost_bps, metrics in [
-        (0.0, backtest_metrics),
-        (5.0, net_5bps_metrics),
-        (config.realistic_cost_bps, live_execution_metrics),
-    ]:
-        cost_stress.append(
-            {
-                "cost_bps": float(cost_bps),
-                "total_return": float(metrics["total_return"]),
-                "sharpe": float(metrics["sharpe"]),
-                "max_drawdown": float(metrics["max_drawdown"]),
-                "turnover": float(metrics["turnover"]),
-            }
-        )
-    for cost_bps in [15.0, 25.0]:
-        _, stress_metrics = backtest_next_open(
-            signals,
-            test_mask,
+    pd.DataFrame(states.attrs["hmm_diagnostics"]).to_csv(LOCAL_LOGS / "gold_hmm_stability.csv", index=False)
+    signals = generate_signals(features.join(states), config)
+    development = signals.loc[signals.index > pd.Timestamp(config.validation_end_date)].loc[
+        : confirmed.ANCHOR
+    ]
+    stress = []
+    for cost in (0.0, 5.0, config.realistic_cost_bps, 15.0, 25.0):
+        sample, metrics = backtest_next_open(
+            development,
+            development.index > pd.Timestamp(config.validation_end_date),
             config,
-            cost_bps=cost_bps,
+            cost_bps=cost,
             write_log=False,
         )
-        cost_stress.append(
-            {
-                "cost_bps": cost_bps,
-                "total_return": float(stress_metrics["total_return"]),
-                "sharpe": float(stress_metrics["sharpe"]),
-                "max_drawdown": float(stress_metrics["max_drawdown"]),
-                "turnover": float(stress_metrics["turnover"]),
-            }
+        stress.append(
+            {k: metrics[k] for k in ("cost_bps", "total_return", "sharpe", "max_drawdown", "turnover")}
         )
-    backtest_robustness = {
-        "sample_role": "reviewed_development_history_not_independent_out_of_sample",
-        "cost_stress": cost_stress,
-        "moving_block_bootstrap": moving_block_bootstrap_summary(live_execution_frame),
-    }
-    (LOCAL_LOGS / "gold_backtest_robustness.json").write_text(
-        json.dumps(json_safe(backtest_robustness), ensure_ascii=False, indent=2, allow_nan=False),
-        encoding="utf-8",
+        if cost == 0:
+            gross = metrics
+        if cost == config.realistic_cost_bps:
+            dev, net = sample, metrics
+    robust = dict(
+        sample_role="reviewed_development_history_not_independent_out_of_sample",
+        cost_stress=stress,
+        moving_block_bootstrap=moving_block_bootstrap_summary(dev),
     )
-    public_signals = overlay_execution_state(signals, live_execution_frame)
-    latest_signal_date = public_signals.dropna(subset=["gold_close"]).index[-1]
-    price_status = build_price_status(latest_signal_date)
-    forward_holdout_metrics = update_forward_ledger(live_execution_frame, config, price_status)
-    backtest_metrics.update(
-        {
-            "net_total_return_5bps": net_5bps_metrics["total_return"],
-            "net_sharpe_5bps": net_5bps_metrics["sharpe"],
-            "net_max_drawdown_5bps": net_5bps_metrics["max_drawdown"],
-            "net_total_return_5bps_without_cash_yield": net_5bps_zero_cash_metrics["total_return"],
-            "cash_yield_return_uplift_5bps": (
-                net_5bps_metrics["total_return"] - net_5bps_zero_cash_metrics["total_return"]
-            ),
-        }
+    write_json_atomic(LOCAL_LOGS / "gold_backtest_robustness.json", robust, indent=2)
+    yearly = build_yearly_backtest_report(dev, cost_bps=config.realistic_cost_bps)
+    now = pd.Timestamp.now(tz="UTC")
+    if additions:
+        signals.loc[[pd.Timestamp(r["date"]) for r in additions], "decision_at"] = now
+    forward = replay_ledger(ledger, additions, signals, config)
+    # Cold start the resumed V1 at unit cash. Do not roll a historical simulated position into the holdout.
+    live = pd.concat([dev, forward]) if forward is not None else dev.copy()
+    public = overlay_execution_state(signals, live)
+    for k in ["pending_reduce", "order_date", "order_limit", "order_open_at"]:
+        public[k] = live[k]
+    dev.to_csv(LOCAL_LOGS / "gold_development_execution.csv")
+    if forward is not None:
+        forward.to_csv(LOCAL_LOGS / "gold_forward_execution.csv")
+    latest = str(market.index[-1].date())
+    source = "COMEX continuous proxy: frozen 101.QO00Y through 2026-07-10, then Sina GC"
+    sources = dict(gold=source, cash_yield="DGS3MO, last observation on or before each date")
+    status = dict(
+        kind="confirmed_daily_close",
+        barEnd=market.market_close.iloc[-1].isoformat(),
+        isFinal=True,
+        sessionDate=latest,
+        timezone=confirmed.TZ,
+        observedAt=now.isoformat(),
+        fetchedAt=fetched.isoformat() if not OFFLINE_MODE else None,
+        intraday=preview,
+        verified=not OFFLINE_MODE,
     )
-    yearly_backtest_metrics = build_yearly_backtest_report(
-        live_execution_frame,
-        cost_bps=config.realistic_cost_bps,
+    quality = dict(
+        passed=not OFFLINE_MODE,
+        offline=OFFLINE_MODE,
+        assetIdentity=dict(passed=not OFFLINE_MODE, source=source),
+        lastYieldDate=str(market.yield_date.iloc[-1].date()),
+        rateSource=rate_source,
+        lastConfirmed=latest,
+        seedSha256=confirmed.SEED_SHA,
+        latestFrozenClose=float(market.gold_close.iloc[-1]),
+        vendorCloseAtRefresh=None if OFFLINE_MODE else float(gold.at[market.index[-1], "gold_close"]),
+        vendorTimeAvailable=False,
+        quarantinedHistoricalOpens=confirmed.BAD_OPENS,
+        staleWarnings=["Offline replay only"]
+        if OFFLINE_MODE
+        else (["FRED refresh failed, using frozen observation"] if rate_source == "fallback" else []),
+        nextConfirmationDue=(
+            confirmed.earliest(
+                pd.DatetimeIndex(
+                    [confirmed.schedule(market.index[-1], market.index[-1] + pd.Timedelta(days=14)).index[1]]
+                )
+            ).iloc[0]
+            + pd.Timedelta(hours=2)
+        ).isoformat(),
     )
-
+    write_json_atomic(stage / LEDGER_NAME, ledger, indent=2)
     build_outputs(
-        public_signals,
-        live_execution_frame,
-        backtest_metrics,
-        live_execution_metrics,
-        forward_holdout_metrics,
-        yearly_backtest_metrics,
-        backtest_robustness,
+        public,
+        dev,
+        gross,
+        net,
+        forward_summary(ledger),
+        yearly,
+        robust,
         sources,
-        state_mapping,
-        data_quality,
+        mapping,
+        quality,
         config,
-        price_status,
+        status,
     )
-
-    latest = public_signals.dropna(subset=["gold_close"]).iloc[-1]
-    return {
-        "as_of": str(latest.name.date()),
-        "price": float(latest["gold_close"]),
-        "market_state": str(latest["market_state"]),
-        "market_state_code": str(latest["market_state_code"]),
-        "guide": str(latest["guide"]),
-        "position": float(latest["position"]),
-        "backtest_metrics": backtest_metrics,
-        "live_execution_metrics": live_execution_metrics,
-        "forward_holdout_metrics": forward_holdout_metrics,
-        "backtest_yearly": yearly_backtest_metrics,
-        "backtest_robustness": backtest_robustness,
-        "outputs": {
-            "signals_csv": str(LOCAL_LOGS / "gold_signals.csv"),
-            "live_execution_csv": str(LOCAL_LOGS / "gold_live_execution.csv"),
-            "backtest_yearly_csv": str(LOCAL_LOGS / "gold_backtest_yearly.csv"),
-            "backtest_robustness_json": str(LOCAL_LOGS / "gold_backtest_robustness.json"),
-            "hmm_stability_csv": str(LOCAL_LOGS / "gold_hmm_stability.csv"),
-            "latest_json": str(PUBLIC_DATA / "gold_research_latest.json"),
-            "price_json": str(PUBLIC_DATA / "gold_price_series.json"),
-            "backtest_json": str(PUBLIC_DATA / "gold_backtest.json"),
-            "forward_ledger_json": str(FORWARD_LEDGER),
-        },
-    }
+    write_json_atomic(LOCAL_LOGS / "data_quality_report.json", quality, indent=2)
+    return dict(asOf=latest, offline=OFFLINE_MODE, development=net, forward=forward_summary(ledger))
 
 
-def main() -> None:
-    global OFFLINE_MODE
-    parser = argparse.ArgumentParser(description="Run the local gold trend + HMM research pipeline.")
-    parser.add_argument("--json", action="store_true", help="Print a JSON summary.")
-    parser.add_argument("--offline", action="store_true", help="Use cached market and macro data without network refresh.")
-    args = parser.parse_args()
-    OFFLINE_MODE = bool(args.offline)
-    summary = run_pipeline()
-    if args.json:
-        print(json.dumps(json_safe(summary), ensure_ascii=False, indent=2, allow_nan=False))
-    else:
-        print(
-            f"{summary['as_of']} {summary['market_state_code']}={summary['market_state']} "
-            f"guide={summary['guide']} position={summary['position']:.1%}"
-        )
+def publish_bundle(stage, destination):
+    # Validate the entire candidate before touching public files. Restore on I/O failure.
+    names = [LEDGER_NAME, "gold_price_series.json", "gold_backtest.json", "gold_research_latest.json"]
+    originals = {k: (destination / k).read_bytes() if (destination / k).exists() else None for k in names}
+    changed = []
+    try:
+        for name in names:
+            os.replace(stage / name, destination / name)
+            changed.append(name)
+    except BaseException:
+        for name in reversed(changed):
+            if originals[name] is None:
+                (destination / name).unlink()
+            else:
+                (destination / name).write_bytes(originals[name])
+        raise
+
+
+def run_pipeline():
+    LOCAL_LOGS.mkdir(exist_ok=True)
+    with (LOCAL_LOGS / "v2.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return _run_locked()
+
+
+def _run_locked():
+    global PUBLIC_DATA, LOCAL_LOGS
+    destination, logs = PUBLIC_DATA, LOCAL_LOGS
+    config = RiskConfig()
+    logs.mkdir(exist_ok=True)
+    ledger = load_ledger(config)
+    with tempfile.TemporaryDirectory(dir=logs) as tmp:
+        stage = Path(tmp)
+        LOCAL_LOGS = stage / "logs"
+        LOCAL_LOGS.mkdir()
+        PUBLIC_DATA = stage
+        try:
+            summary = build_production(stage, ledger, config)
+            if OFFLINE_MODE:
+                shutil.copytree(stage, logs / "offline_v2", dirs_exist_ok=True)
+            else:
+                subprocess.run(
+                    ["node", str(ROOT / "scripts/check-site-data.mjs"), str(stage)],
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    text=True,
+                )
+                shutil.copytree(LOCAL_LOGS, logs / "production_v2", dirs_exist_ok=True)
+                publish_bundle(stage, destination)
+            return summary
+        finally:
+            PUBLIC_DATA, LOCAL_LOGS = destination, logs
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="V1 next-open gold research")
+    parser.add_argument("--offline", action="store_true", help="Replay into local_logs/offline_v2 only")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+    OFFLINE_MODE = args.offline
+    summary = run_pipeline()
+    print(
+        json.dumps(json_safe(summary), ensure_ascii=False, indent=2, allow_nan=False)
+        if args.json
+        else f"{summary['asOf']} V1 {'offline replay' if OFFLINE_MODE else 'verified'}"
+    )

@@ -1,39 +1,48 @@
 {
-  "asOf": "2026-10-23",
+  "schemaVersion": 2,
+  "strategy": "V1",
+  "orderOpenAt": null,
+  "pendingReduce": false,
+  "orderDate": null,
+  "orderLimit": null,
+  "asOf": "2026-12-11",
   "asset": "COMEX 黄金连续合约 QO00Y/GC proxy",
-  "assetDetail": "东方财富 101.QO00Y 缓存为历史主序列；AkShare/Sina COMEX GC 同资产族序列负责日常延伸和盘中尾部刷新",
-  "price": 4009.5,
+  "assetDetail": "历史为东方财富 101.QO00Y，2026-07-13 起使用 AkShare/Sina GC。盘中报价单独展示。",
+  "price": 3753.1,
   "priceStatus": {
     "kind": "confirmed_daily_close",
+    "barEnd": "2026-12-11T22:00:00+00:00",
     "isFinal": true,
-    "sessionDate": "2026-10-23",
-    "observedAt": "2026-10-25T20:49:37.035395+00:00",
+    "sessionDate": "2026-12-11",
     "timezone": "Asia/Shanghai",
-    "settlementRule": "COMEX session is treated as final after 08:00 Asia/Shanghai on the next calendar day"
+    "observedAt": "2026-12-12T02:35:04.980186+00:00",
+    "fetchedAt": "2026-12-12T02:35:00.695072+00:00",
+    "intraday": null,
+    "verified": true
   },
-  "dailyChange": -0.007500371305510178,
+  "dailyChange": 0.012982456140350873,
   "isMetaEvent": false,
   "isAcceptedEvent": false,
   "marketStateCode": "s2",
   "marketState": "熊市",
-  "guide": "卖出（下一交易日开盘）",
-  "rawSignal": "flat_pending",
-  "position": 0.692624996336489,
+  "guide": "卖出/空仓",
+  "rawSignal": "flat",
+  "position": 0.0,
   "recommendedPosition": 0.0,
   "pendingEntry": false,
-  "pendingExit": true,
+  "pendingExit": false,
   "riskHalted": false,
-  "atrStop": 3945.4285714285706,
-  "takeProfit": 5639.485714285715,
-  "entryDate": "2026-08-20",
-  "entryFillPrice": 4580.7,
-  "entryCostPrice": 4584.364559999999,
-  "entryTargetPosition": 0.7210618633205147,
-  "atrPct": 0.017517324924732295,
+  "atrStop": null,
+  "takeProfit": null,
+  "entryDate": null,
+  "entryFillPrice": null,
+  "entryCostPrice": null,
+  "entryTargetPosition": null,
+  "atrPct": 0.030919202031082865,
   "risk": {
     "train_end_date": "2021-02-23",
     "validation_end_date": "2023-02-27",
-    "forward_holdout_start_date": "2026-07-13",
+    "forward_holdout_start_date": "2026-12-14",
     "max_position": 1.0,
     "max_leverage": 1.0,
     "long_only": true,
@@ -63,70 +72,68 @@
     "live_hard_drawdown_position": 0.0
   },
   "backtestMetrics": {
-    "execution_model": "t_close_signal_t_plus_1_open_with_intraday_atr_fills",
+    "execution_model": "v1-next-open-net-risk",
     "cost_bps": 0.0,
     "sharpe_definition": "annualized_excess_return_over_lagged_haircut_cash_yield",
-    "total_return": 1.7332862996180323,
-    "benchmark_return": 1.1865030674846615,
-    "annual_return": 0.30864010106679585,
-    "annual_vol": 0.16532349948667774,
-    "sharpe": 1.4694722587593774,
-    "sortino": 2.559130423033429,
-    "calmar": 1.8057898040709182,
+    "total_return": 1.7463848810669442,
+    "benchmark_return": 1.0466802999318339,
+    "annual_return": 0.29768953134517107,
+    "annual_vol": 0.16235835757225373,
+    "sharpe": 1.4423837428317599,
+    "sortino": 2.2149181898402666,
+    "calmar": 1.7417202710331545,
     "max_drawdown": -0.17091695853582012,
-    "benchmark_annual_vol": 0.202227121924012,
-    "benchmark_sharpe": 0.9400059431957718,
-    "benchmark_max_drawdown": -0.26405621561647785,
-    "active_day_ratio": 0.9012738853503185,
-    "daily_win_rate_when_active": 0.5740149094781682,
-    "test_trades": 23,
+    "benchmark_annual_vol": 0.20718440597329332,
+    "benchmark_sharpe": 0.8046396504842269,
+    "benchmark_max_drawdown": -0.34566131940271083,
+    "active_day_ratio": 0.8812691914022518,
+    "daily_win_rate_when_active": 0.5331010452961672,
+    "test_trades": 24,
     "entries": 12,
-    "exits": 11,
-    "turnover": 21.601042292310762,
+    "exits": 12,
+    "reductions": 0,
+    "turnover": 22.293226384850524,
     "drawdown_scaled_days": 0,
-    "cash_interest_earned": 0.048019834788105197,
-    "net_total_return_5bps": 1.703959216364332,
-    "net_sharpe_5bps": 1.4527294302126545,
-    "net_max_drawdown_5bps": -0.17220055197467643,
-    "net_total_return_5bps_without_cash_yield": 1.6569610960497805,
-    "cash_yield_return_uplift_5bps": 0.04699812031455153
+    "cash_interest_earned": 0.061118416237016686
   },
   "liveExecutionMetrics": {
-    "execution_model": "t_close_signal_t_plus_1_open_with_intraday_atr_fills",
+    "execution_model": "v1-next-open-net-risk",
     "cost_bps": 8.0,
     "sharpe_definition": "annualized_excess_return_over_lagged_haircut_cash_yield",
-    "total_return": 1.6865126795293235,
-    "benchmark_return": 1.1865030674846615,
-    "annual_return": 0.3026113666716317,
-    "annual_vol": 0.16517956662130961,
-    "sharpe": 1.4426436240184497,
-    "sortino": 2.507089855724877,
-    "calmar": 1.7494999563703495,
-    "max_drawdown": -0.17297020532624252,
-    "benchmark_annual_vol": 0.202227121924012,
-    "benchmark_sharpe": 0.9400059431957718,
-    "benchmark_max_drawdown": -0.26405621561647785,
-    "active_day_ratio": 0.9012738853503185,
-    "daily_win_rate_when_active": 0.5740149094781682,
-    "test_trades": 23,
+    "total_return": 1.7021623211424473,
+    "benchmark_return": 1.0466802999318339,
+    "annual_return": 0.29226739315581995,
+    "annual_vol": 0.16205093764912734,
+    "sharpe": 1.4189640373851347,
+    "sortino": 2.175107113808427,
+    "calmar": 1.7013922702002737,
+    "max_drawdown": -0.17178131009224384,
+    "benchmark_annual_vol": 0.20718440597329332,
+    "benchmark_sharpe": 0.8046396504842269,
+    "benchmark_max_drawdown": -0.34566131940271083,
+    "active_day_ratio": 0.8812691914022518,
+    "daily_win_rate_when_active": 0.5319396051103368,
+    "test_trades": 24,
     "entries": 12,
-    "exits": 11,
-    "turnover": 21.594671253392942,
+    "exits": 12,
+    "reductions": 0,
+    "turnover": 22.250709250966956,
     "drawdown_scaled_days": 0,
-    "cash_interest_earned": 0.04727995510618674
+    "cash_interest_earned": 0.06043378437186685
   },
   "forwardHoldoutMetrics": {
-    "start": "2026-07-13",
-    "end": "2026-10-23",
-    "days": 75,
-    "total_return": -0.08536125991662524,
-    "benchmark_return": -0.028412188768401236,
-    "average_position": 0.44440468892370993,
-    "trade_days": 1,
-    "append_only": true,
-    "strategy_version": "2026-07-13-v1",
-    "execution_engine_version": "strict-next-open-v2",
-    "config_fingerprint": "342b2b3609350d28cc086c555fc4638dfbe5327dddc9e1df350a4118c475ee29"
+    "ledger_sha256": "4e08217b459764bc60803daa744ff60c863f112964d824f470dab1df6b2aaeb5",
+    "strategy_version": "2026-12-12-v1-net-risk",
+    "config_fingerprint": "9d34efbac1c2d10d0ac8cbfd0d01a37d9ab5321d2282b27b7603507f4fca7b3c",
+    "start": "2026-12-14",
+    "end": null,
+    "days": 0,
+    "total_return": 0.0,
+    "benchmark_return": 0.0,
+    "trade_days": 0,
+    "backfilled_days": 0,
+    "missed_signals": 0,
+    "append_only": true
   },
   "backtestYearly": [
     {
@@ -142,32 +149,32 @@
     {
       "year": 2024,
       "cost_bps": 8.0,
-      "total_return": 0.2858063575912122,
+      "total_return": 0.28580635759121353,
       "benchmark_return": 0.27361563517915277,
-      "sharpe": 1.3676325887851675,
-      "max_drawdown": -0.08033073430965887,
-      "average_position": 0.9613899613899615,
+      "sharpe": 1.3676325887851712,
+      "max_drawdown": -0.08033073430965765,
+      "average_position": 0.9613899613899614,
       "turnover": 6.011405145561705
     },
     {
       "year": 2025,
       "cost_bps": 8.0,
-      "total_return": 0.6079177256844519,
+      "total_return": 0.6079177256844515,
       "benchmark_return": 0.6402387041773243,
-      "sharpe": 2.2889092241570412,
-      "max_drawdown": -0.09866239853664105,
-      "average_position": 0.972762645914397,
-      "turnover": 6.028604415008696
+      "sharpe": 2.2889092241570395,
+      "max_drawdown": -0.0986623985366416,
+      "average_position": 0.9727626459143969,
+      "turnover": 6.0286044150086955
     },
     {
       "year": 2026,
       "cost_bps": 8.0,
-      "total_return": 0.14915701724902974,
-      "benchmark_return": -0.0738045738045755,
-      "sharpe": 0.9223912326991561,
-      "max_drawdown": -0.17297020532624308,
-      "average_position": 0.4522107726083607,
-      "turnover": 6.534954846500808
+      "total_return": 0.15585115854759457,
+      "benchmark_return": -0.13303303303303426,
+      "sharpe": 0.8632128193205694,
+      "max_drawdown": -0.17178131009224362,
+      "average_position": 0.38492911888263015,
+      "turnover": 7.190992844074823
     }
   ],
   "backtestRobustness": {
@@ -175,38 +182,38 @@
     "cost_stress": [
       {
         "cost_bps": 0.0,
-        "total_return": 1.7332862996180323,
-        "sharpe": 1.4694722587593774,
+        "total_return": 1.7463848810669442,
+        "sharpe": 1.4423837428317599,
         "max_drawdown": -0.17091695853582012,
-        "turnover": 21.601042292310762
+        "turnover": 22.293226384850524
       },
       {
         "cost_bps": 5.0,
-        "total_return": 1.703959216364332,
-        "sharpe": 1.4527294302126545,
-        "max_drawdown": -0.17220055197467643,
-        "turnover": 21.597058920131815
+        "total_return": 1.7186538174046269,
+        "sharpe": 1.4277746816610561,
+        "max_drawdown": -0.1714303464047242,
+        "turnover": 22.266575793695623
       },
       {
         "cost_bps": 8.0,
-        "total_return": 1.6865126795293235,
-        "sharpe": 1.4426436240184497,
-        "max_drawdown": -0.17297020532624252,
-        "turnover": 21.594671253392942
+        "total_return": 1.7021623211424473,
+        "sharpe": 1.4189640373851347,
+        "max_drawdown": -0.17178131009224384,
+        "turnover": 22.250709250966956
       },
       {
         "cost_bps": 15.0,
-        "total_return": 1.6462361464803204,
-        "sharpe": 1.4189963410931392,
-        "max_drawdown": -0.1747645970974927,
-        "turnover": 21.58910689563697
+        "total_return": 1.6641057441472662,
+        "sharpe": 1.3982774167454108,
+        "max_drawdown": -0.17259149407654129,
+        "turnover": 22.21404210275084
       },
       {
         "cost_bps": 25.0,
-        "total_return": 1.5897327811807376,
-        "sharpe": 1.3849490404591338,
-        "max_drawdown": -0.17732445413606812,
-        "turnover": 21.581174456326213
+        "total_return": 1.610750201455803,
+        "sharpe": 1.3684243349291114,
+        "max_drawdown": -0.1737281581600042,
+        "turnover": 22.16250219323506
       }
     ],
     "moving_block_bootstrap": {
@@ -217,95 +224,67 @@
       "simulations": 2000,
       "seed": 20260713,
       "total_return": {
-        "p05": 0.5915044089590799,
-        "median": 1.7043050865798943,
-        "p95": 3.8999143994746888
+        "p05": 0.5410433526360666,
+        "median": 1.6299527828397087,
+        "p95": 3.82215629280786
       },
       "sharpe": {
-        "p05": 0.6047629601194956,
-        "median": 1.4606543619256565,
-        "p95": 2.366634367558004
+        "p05": 0.5364604725924187,
+        "median": 1.3709980423524457,
+        "p95": 2.2717018178537196
       },
       "max_drawdown": {
-        "p05": -0.2190340491550668,
-        "median": -0.13768145193341758,
-        "p95": -0.09696480356521914
+        "p05": -0.21611815996691794,
+        "median": -0.13965199439095316,
+        "p95": -0.0984337487138448
       },
-      "probability_positive_total_return": 1.0,
-      "probability_positive_sharpe": 0.9995
+      "probability_positive_total_return": 0.999,
+      "probability_positive_sharpe": 0.998
     }
   },
   "stateMapping": {
-    "1": "牛市",
-    "0": "熊市",
-    "2": "震荡",
-    "3": "恐慌"
+    "2": "牛市",
+    "3": "熊市",
+    "1": "震荡",
+    "0": "恐慌"
   },
   "sources": {
-    "gold": "COMEX gold continuous history: Eastmoney 101.QO00Y cache extended/refreshed with AkShare/Sina COMEX gold continuous GC extension; OHLC repaired rows=2",
-    "cash_yield": "FRED DGS3MO 3-month Treasury yield"
+    "gold": "COMEX continuous proxy: frozen 101.QO00Y through 2026-07-10, then Sina GC",
+    "cash_yield": "DGS3MO, last observation on or before each date"
   },
   "dataQuality": {
-    "generatedAt": "2026-10-25T20:49:34Z",
-    "referenceDate": "2026-10-26",
     "passed": true,
+    "offline": false,
     "assetIdentity": {
-      "expected": "COMEX gold continuous proxy in USD per troy ounce",
-      "source": "COMEX gold continuous history: Eastmoney 101.QO00Y cache extended/refreshed with AkShare/Sina COMEX gold continuous GC extension; OHLC repaired rows=2",
-      "passed": true
+      "passed": true,
+      "source": "COMEX continuous proxy: frozen 101.QO00Y through 2026-07-10, then Sina GC"
     },
-    "checks": {
-      "gold": {
-        "available": true,
-        "source": "COMEX gold continuous history: Eastmoney 101.QO00Y cache extended/refreshed with AkShare/Sina COMEX gold continuous GC extension; OHLC repaired rows=2",
-        "rows": 3354,
-        "start": "2013-06-25",
-        "end": "2026-10-23",
-        "latestClose": 4009.5,
-        "missingClose": 0,
-        "invalidOhlcRows": 0
-      },
-      "cash_yield": {
-        "available": true,
-        "source": "FRED DGS3MO 3-month Treasury yield",
-        "rows": 3354,
-        "start": "2013-06-25",
-        "end": "2026-10-23",
-        "missingRows": 0
-      }
-    },
-    "rawAvailability": {
-      "gold_close": {
-        "lastObserved": "2026-10-23",
-        "ageDays": 3,
-        "maxAgeDays": 7,
-        "stale": false
-      },
-      "cash_yield_pct": {
-        "lastObserved": "2026-10-22",
-        "ageDays": 4,
-        "maxAgeDays": 10,
-        "stale": false
-      }
-    },
-    "staleWarnings": []
+    "lastYieldDate": "2026-12-10",
+    "rateSource": "frozen",
+    "lastConfirmed": "2026-12-11",
+    "seedSha256": "5f8b02d447f86cc38ed7282ba4b911f62278e8c68142006cd49fc45e122b7fa3",
+    "latestFrozenClose": 3753.1,
+    "vendorCloseAtRefresh": 3753.1,
+    "vendorTimeAvailable": false,
+    "quarantinedHistoricalOpens": [
+      "2026-07-13",
+      "2026-07-27",
+      "2026-09-28",
+      "2026-11-02",
+      "2026-11-23"
+    ],
+    "staleWarnings": [],
+    "nextConfirmationDue": "2026-12-15T00:10:00+00:00",
+    "fileSha256": {
+      "gold_forward_v2.json": "ad2c066175b50ca204844238fe2af70c0f66ebc9ad6e8589f152557c092b4cec",
+      "gold_price_series.json": "37c988c517b0732109237f98ed2eef8c11c95461d3cf24db45e92143625d508c",
+      "gold_backtest.json": "d88c535acca59dbdba09dcb6bc85ed8ac1229e5ecab387cd82b8e76d9ed34bc6"
+    }
   },
   "notes": [
-    "每日生产流水线只加载正式策略实际消费的 COMEX 黄金 OHLC 与 FRED DGS3MO 现金收益率；早期研究用宏观、持仓和 ETF 数据源已移出生产路径。",
-    "黄金历史沿用 101.QO00Y 缓存，并用 AkShare/Sina COMEX GC 同资产族序列更新最新日期；不允许回退到不同币种或交易场所的黄金资产。",
-    "DGS3MO 缓存不超过 7 天时不重复请求 FRED，超过 10 天则无法通过网站发布质量门。",
-    "正式算法只运行已采纳的趋势、CUSUM、ATR 和 walk-forward HMM 规则，不包含候选策略或分类预测路径。",
-    "网站持仓、止损、止盈和待执行动作统一来自正式次日开盘执行账本，不再使用独立的收盘成交状态机。",
-    "若最新交易日尚未收盘，网站使用程序运行时取得的最新价格计算当日模型快照，并明确标注为盘中数据；前瞻账本仍只记录已结束交易日。",
-    "HMM 固定使用初始训练期可用的 gold_core 特征集合，后续重训不允许因数据源变长而改变模型维度。",
-    "训练和验证截止日已经冻结；2026-07-13 之后的新数据作为 forward holdout，不回流到历史参数选择。",
-    "HMM 使用 expanding walk-forward，并约每 252 个交易日重训一次，所有状态概率只使用当时可得数据。",
-    "入场仓位按 ATR 止损距离缩放：普通趋势风险预算 10%，120 日收益达到 12% 的强趋势预算 14%；隔夜跳空可能使实际损失超过计划值。",
-    "实盘模拟使用 t 日收盘信号、t+1 日开盘成交、盘中 ATR 障碍、买卖两侧各自计入交易成本，并应用回撤降仓约束。",
-    "网站主回测采用次日开盘事件驱动口径；盘中障碍按障碍价成交，隔夜跳空穿越障碍按开盘价成交。",
-    "部分仓位回测使用现金与黄金持仓单位逐日盯市，不假设开盘免费再平衡。",
-    "未投资现金按上一可得日 FRED DGS3MO 三个月美债收益率计息，并保守扣减 50bps；现金利息与黄金择时收益分开披露。",
-    "HMM 退出需要熊市/恐慌且跌破 60 日均线连续确认 20 天。",
-    "研究结果不构成投资建议。"
+    "V1 使用经收盘后重取的日线。盘中报价仅供参考。止损预算含买卖费用，跳空仍可能超出预算。",
+    "V1 按下一交易日开盘价计算仓位和模拟成交。前瞻若晚于开盘才生成信号，不追溯成交。",
+    "历史为混合连续价格代理，未计真实逐合约换月与保证金。",
+    "开发历史截至 2026-12-11。V1 恢复后从空仓独立记录，原 75 日账本保持封存。"
   ]
 }

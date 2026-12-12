@@ -1,3 +1,4 @@
+import SignalStatus from "./SignalStatus";
 import latest from "../public/data/gold_research_latest.json";
 import priceSeries from "../public/data/gold_price_series.json";
 import backtestSeries from "../public/data/gold_backtest.json";
@@ -26,7 +27,8 @@ type BacktestPoint = {
 
 const prices = priceSeries as Point[];
 const backtest = backtestSeries as BacktestPoint[];
-const isIntradaySnapshot = latest.priceStatus.isFinal === false;
+const intraday = latest.priceStatus.intraday as { date: string; price: number } | null;
+const forward = latest.forwardHoldoutMetrics;
 const observedAtParts = Object.fromEntries(
   new Intl.DateTimeFormat("en-CA", {
     timeZone: latest.priceStatus.timezone,
@@ -41,9 +43,7 @@ const observedAtParts = Object.fromEntries(
 const observedAt = `${observedAtParts.year}-${observedAtParts.month}-${observedAtParts.day} ${observedAtParts.hour}:${observedAtParts.minute}`;
 const priceSessionLabel = `行情交易日 ${latest.asOf}`;
 const siteUpdatedLabel = `网站更新于 ${observedAt}（北京时间）`;
-const priceTimestampLabel = isIntradaySnapshot
-  ? `盘中快照 · 模型生成于 ${observedAt}（北京时间）`
-  : `已收盘 · 模型生成于 ${observedAt}（北京时间）`;
+const priceTimestampLabel = `已收盘 · 模型生成于 ${observedAt}（北京时间）`;
 
 function pct(value: number, digits = 1) {
   return `${(value * 100).toFixed(digits)}%`;
@@ -86,10 +86,6 @@ function actionClass(action: string) {
   if (action.includes("买入")) return "buy";
   if (action.includes("卖出")) return "sell";
   return "watch";
-}
-
-function displayGuide(action: string) {
-  return action.startsWith("买入") ? "买入" : action;
 }
 
 function Gauge({
@@ -255,7 +251,7 @@ function EquityChart() {
     <section className="panel">
       <div className="sectionHead">
         <div>
-          <p className="eyebrow">开发历史回测 · 8bps 严格执行</p>
+          <p className="eyebrow">开发历史 · V1 · T+1 开盘模拟</p>
           <h2>策略净值 vs 买入持有</h2>
         </div>
         <div className="backtestSummary" aria-label="历史测试回测摘要">
@@ -274,7 +270,7 @@ function EquityChart() {
       </svg>
       <div className="legend">
         <span><i className="legendEquity" />策略（买卖各 8bps）</span>
-        <span><i className="legendBench" />买入持有</span>
+        <span><i className="legendBench" />黄金价格基准（未扣费）</span>
       </div>
     </section>
   );
@@ -337,7 +333,7 @@ function MetricCard({
 
 export default function Home() {
   const guide = latest.guide;
-  const guideLabel = displayGuide(guide);
+
   const latestPoint = prices[prices.length - 1];
   const previousPoint = prices[prices.length - 2];
   const oneDay = latestPoint.close / previousPoint.close - 1;
@@ -347,14 +343,8 @@ export default function Home() {
     && latest.entryDate != null
     && latest.entryFillPrice != null
     && latest.entryCostPrice != null;
-  const nextOpenAdjustment = latest.pendingEntry
-    ? `买入至 ${pct(recommendedPosition, 1)}`
-    : latest.pendingExit
-      ? `卖出至 ${pct(recommendedPosition, 1)}`
-      : pct(0, 1);
-  const entryTargetPosition = hasActiveEntry && latest.entryTargetPosition != null
-    ? latest.entryTargetPosition
-    : 0;
+  const hasOrder = latest.pendingEntry || latest.pendingExit || latest.pendingReduce;
+  const entryTarget = latest.entryTargetPosition ?? 0;
 
   return (
     <main>
@@ -369,34 +359,36 @@ export default function Home() {
 
         <div className="heroGrid">
           <div className={`decision decision-${signalTone}`}>
-            <p className="eyebrow">今日操作</p>
-            <h1 className={signalTone}>{guideLabel}</h1>
+            <SignalStatus expires={latest.orderOpenAt ?? latest.dataQuality.nextConfirmationDue}
+              verified={latest.priceStatus.verified && latest.dataQuality.passed}
+              guide={guide} orderDate={latest.orderDate} tone={signalTone} started={forward.days > 0} />
             <p className="decisionCopy">
-              当前 HMM 状态为{latest.marketState}。正式信号由 120 日长期趋势与 CUSUM 事件共同触发，
-              HMM 只负责确认趋势破坏退出。
+              {latest.asOf} 确认收盘 · HMM 状态为{latest.marketState}。
+              盘中价格仅供参考，所有指令均为模拟。
             </p>
             <div className="decisionMeta">
               <span>常态风险 {pct(latest.risk.normal_trend_risk_budget, 0)}</span>
               <span>强趋势风险 {pct(latest.risk.strong_trend_risk_budget, 0)}</span>
-              <span>当前仓位 {pct(latest.position, 1)}</span>
-              <span>下一开盘调整 {nextOpenAdjustment}</span>
+              <span>收盘仓位 {pct(latest.position, 1)}</span>
+              <span>{hasOrder ? `快照计划开盘日 ${latest.orderDate}` : "暂无待执行订单"}</span>
+              <span>前瞻错过信号 {forward.missed_signals} 次</span>
             </div>
             <div className="decisionGauges">
-              <Gauge
-                label="目标仓位"
-                value={entryTargetPosition * 100}
-                tone={entryTargetPosition > 0 ? "buy" : signalTone}
-              />
+              <Gauge label="入场目标" value={entryTarget * 100} tone="watch" />
+              <Gauge label={hasOrder ? "信号日预计仓位" : "收盘仓位"}
+                value={recommendedPosition * 100} tone={signalTone} />
             </div>
           </div>
 
           <div className="snapshot">
-            <MetricCard label={isIntradaySnapshot ? "黄金价格（盘中）" : "黄金收盘价"} value={num(latest.price, 2)} detail={`${priceTimestampLabel} · 日变化 ${pct(oneDay, 2)}`} />
+            <MetricCard label="黄金收盘价" value={num(latest.price, 2)} detail={`${priceTimestampLabel} · 日变化 ${pct(oneDay, 2)}`} />
+            {intraday && <MetricCard label="盘中参考价" value={num(intraday.price)}
+              detail={`${intraday.date} · 不参与确认信号和净值`} />}
             {hasActiveEntry && (
               <MetricCard
                 label="买入成本价"
-                value={num(latest.entryCostPrice, 2)}
-                detail={`买入时间 ${latest.entryDate} · 开盘成交价 ${num(latest.entryFillPrice, 2)} · 已含买入侧 ${latest.risk.realistic_cost_bps.toFixed(0)}bps`}
+                value={num(latest.entryCostPrice!, 2)}
+                detail={`买入时间 ${latest.entryDate} · 开盘成交价 ${num(latest.entryFillPrice!, 2)} · 已含买入侧 ${latest.risk.realistic_cost_bps.toFixed(0)}bps`}
               />
             )}
             <MetricCard
@@ -416,6 +408,17 @@ export default function Home() {
       </section>
 
       <section className="contentGrid">
+        <section className="panel wide">
+          <div className="sectionHead"><h2>前瞻模拟 · V1</h2>
+            <span>{forward.start} 起 · {forward.days} 个交易日</span></div>
+          <div className="riskList">
+            <span>策略 {forward.days ? pct(forward.total_return, 2) : "待积累"}</span>
+            <span>黄金基准 {forward.days ? pct(forward.benchmark_return, 2) : "待积累"}</span>
+            <span>换手 {forward.trade_days} 日</span><span>延迟补录 {forward.backfilled_days} 日</span>
+            <span>利率观测日 {latest.dataQuality.lastYieldDate}</span>
+            <span>历史异常开盘已隔离 {latest.dataQuality.quarantinedHistoricalOpens.length} 日</span>
+          </div>
+        </section>
         <PriceChart />
         <StateTape />
         <EquityChart />
@@ -429,8 +432,8 @@ export default function Home() {
           </div>
           <div className="rules">
             <p><strong>趋势事件</strong><span>当 120 日长期趋势成立时，用 CUSUM 波动阈值触发候选交易事件，最小间隔 {latest.risk.meta_event_gap_days} 个交易日；HMM 主要负责状态监控和退出风控。</span></p>
-            <p><strong>正式趋势入场</strong><span>候选事件只由长期趋势 + CUSUM 决定。常态计划止损风险为 {pct(latest.risk.normal_trend_risk_budget, 0)}；价格高于 120 日均线且 120 日收益达到 {pct(latest.risk.strong_trend_ret_120_threshold, 0)} 时，提高至 {pct(latest.risk.strong_trend_risk_budget, 0)}。</span></p>
-            <p><strong>退出规则</strong><span>买入后不设置强制持仓到期；退出仅由 {latest.risk.profit_atr_multiple.toFixed(0)} ATR 止盈、{latest.risk.stop_atr_multiple.toFixed(0)} ATR 止损，或 HMM 熊市/恐慌跌破 60 日均线连续确认 {latest.risk.hmm_exit_confirmation_days} 天决定。</span></p>
+            <p><strong>正式趋势入场</strong><span>候选事件只由长期趋势 + CUSUM 决定。按计划止损价估算，风险预算含双边费用，跳空仍可能超出预算。常态风险为 {pct(latest.risk.normal_trend_risk_budget, 0)}；价格高于 120 日均线且 120 日收益达到 {pct(latest.risk.strong_trend_ret_120_threshold, 0)} 时，提高至 {pct(latest.risk.strong_trend_risk_budget, 0)}。</span></p>
+            <p><strong>退出规则</strong><span>收盘确认信号，按下一交易日同一开盘价计算仓位和成交，实际成交可能存在价差。前瞻信号错过开盘则不补成交。除回撤减仓与清仓外，退出由 {latest.risk.profit_atr_multiple.toFixed(0)} ATR 止盈、{latest.risk.stop_atr_multiple.toFixed(0)} ATR 止损，或 HMM 熊市/恐慌跌破 60 日均线连续确认 {latest.risk.hmm_exit_confirmation_days} 天决定。</span></p>
           </div>
         </section>
 
@@ -468,7 +471,7 @@ export default function Home() {
               不应被理解为对黄金、期货、ETF 或任何金融产品的买卖建议。
             </p>
             <p>
-              黄金价格采用 {latest.asset}，未投资现金利率采用三个月美债收益率并做保守折减。
+              黄金采用 {latest.asset}，未模拟真实逐合约换月、整数手数和保证金。闲置现金按滞后三个月期美债收益率折减计息。
             </p>
             <p>
               任何真实交易都需要结合账户风险承受能力、流动性、保证金规则和独立判断。
