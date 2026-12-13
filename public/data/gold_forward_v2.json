@@ -1,7 +1,7 @@
 {
   "strategyVersion": "2026-12-12-v1-net-risk",
   "executionEngineVersion": "v1-next-open-net-risk",
-  "configFingerprint": "9d34efbac1c2d10d0ac8cbfd0d01a37d9ab5321d2282b27b7603507f4fca7b3c",
+  "configFingerprint": "590d2b9a83a14e68fb22fa9c9f954f7a413ac677baf6e2e85e1b1bd0a0f118ca",
   "start": "2026-12-14",
   "seedSha256": "5f8b02d447f86cc38ed7282ba4b911f62278e8c68142006cd49fc45e122b7fa3",
   "appendOnly": true,

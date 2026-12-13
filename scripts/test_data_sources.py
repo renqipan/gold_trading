@@ -1,4 +1,4 @@
-"""Probe the actual V2 ingestion path without persisting quotes or ledger entries."""
+"""Probe the production data sources without persisting quotes or ledger entries."""
 
 import sys
 from pathlib import Path

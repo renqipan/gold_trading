@@ -154,7 +154,7 @@ function validateDateTopology(path) {
   }
 }
 
-// V2: confirmed rows must remain fixed, including the recorded input vintage.
+// Confirmed rows must remain fixed, including the recorded input vintage.
 validateDateTopology("public/data/gold_price_series.json");
 validateDateTopology("public/data/gold_backtest.json");
 

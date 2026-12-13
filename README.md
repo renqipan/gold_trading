@@ -2,7 +2,7 @@
 
 这是一个中文黄金量化研究与网站项目。正式策略使用可解释的趋势、CUSUM、ATR 风控和 walk-forward HMM，只做多或空仓，不做空、不加杠杆。
 
-项目目前只保留一套正式策略，即修正后的 V1 次日开盘策略。V2 仅用于研究对比。
+项目目前只保留一套正式策略，即修正后的 V1 次日开盘策略。
 
 ## 当前策略
 
@@ -41,7 +41,7 @@ drawdown_120
 - 冻结训练截止日：2021-02-23。
 - 冻结验证截止日：2023-02-27。
 - 2023-02-28 至 2026-12-11 为已用于研究和选版的开发历史。
-- 修正后的 V1 自 2026-12-14 从空仓开始独立前瞻模拟。自 2026-07-13 起的原 75 条前瞻记录已封存。
+- 修正后的 V1 自 2026-12-14 从空仓开始独立前瞻模拟。原 75 条前瞻记录保存在 Git 提交 `8cdf34b` 中。
 - 信号在 `t` 日收盘确认后生成，交易在 `t+1` 日开盘模拟执行。错过开盘的前瞻信号不补成交。
 - ATR 障碍按盘中价格处理，隔夜跳空穿越障碍按开盘价处理。
 - 逐日记录现金和黄金单位，不假设免费再平衡。
@@ -57,7 +57,7 @@ drawdown_120
 - 12 次买入、12 次卖出。
 - 同期买入持有收益：104.67%，最大回撤 -34.57%。
 
-现行回测与选版结果见 [research/STRATEGY_SELECTION.md](research/STRATEGY_SELECTION.md)，历史审计与计划见 [research/STRATEGY_AUDIT.md](research/STRATEGY_AUDIT.md) 和 [PLAN.md](PLAN.md)。
+现行回测与选版结果见 [research/STRATEGY_SELECTION.md](research/STRATEGY_SELECTION.md)，后续计划见 [PLAN.md](PLAN.md)。
 
 ## 网站
 
@@ -197,12 +197,14 @@ app/                              网站页面和样式
 public/data/                      提交到 GitHub 的网站 JSON
 research/gold_research_pipeline.py  正式策略、回测和数据流水线
 research/requirements.txt         Python 依赖
-research/STRATEGY_AUDIT.md        历史项目审计
+research/STRATEGY_SELECTION.md    正式策略与回测口径
 scripts/check-site-data.mjs       网站数据发布门
 scripts/test_strategy_engine.py   正式执行器测试
+scripts/test_pipeline.py          行情、订单和前瞻账本测试
+scripts/check_replay.py           正式回测和前瞻账本重放
 scripts/test_data_sources.py      外部数据源探测
 scripts/update_website_daily.sh   每日更新、验证、提交和推送
-PLAN.md                           历史策略与发布计划
+PLAN.md                           后续研究计划
 ```
 
 `data/raw/` 与 `local_logs/` 仅保存在本地，不提交到 GitHub。

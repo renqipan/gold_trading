@@ -10,7 +10,6 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "research"))
 
-import gold_research_pipeline as pipeline
 from gold_research_pipeline import (
     RiskConfig,
     backtest_next_open,
@@ -106,24 +105,6 @@ def test_primary_signal_uses_only_the_adopted_long_term_trend() -> None:
         index=pd.date_range("2024-01-01", periods=3),
     )
     assert primary_long_signal(frame).tolist() == [False, True, True]
-
-
-def test_signal_builder_has_no_legacy_close_execution_state() -> None:
-    frame = execution_frame(80)
-    frame["sma_20"] = 95.0
-    signals = pipeline.generate_signals(frame, RiskConfig())
-    assert {"tb_event", "tb_accepted_event", "primary_trend_signal"}.issubset(signals.columns)
-    retired = {
-        "position",
-        "atr_stop",
-        "tb_take_profit",
-        "execution_action",
-        "exit_reason",
-        "raw_signal",
-        "guide",
-        "fill_price",
-    }
-    assert retired.isdisjoint(signals.columns)
 
 
 def test_long_only_unlevered_config_is_enforced() -> None:
@@ -459,7 +440,6 @@ if __name__ == "__main__":
     test_dynamic_trend_risk_budget()
     test_partial_position_uses_cash_and_units_without_free_rebalancing()
     test_primary_signal_uses_only_the_adopted_long_term_trend()
-    test_signal_builder_has_no_legacy_close_execution_state()
     test_long_only_unlevered_config_is_enforced()
     test_signal_executes_only_at_next_open_and_last_signal_remains_pending()
     test_entry_barriers_use_next_open_and_signal_day_atr()
@@ -472,4 +452,4 @@ if __name__ == "__main__":
     test_soft_drawdown_reduces_existing_position_at_next_open()
     test_soft_drawdown_scales_pending_target()
     test_public_state_overlay_uses_strict_execution_ledger()
-    print("16 legacy execution and signal tests passed")
+    print("15 V1 execution and signal tests passed")

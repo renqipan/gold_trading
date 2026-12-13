@@ -1,4 +1,4 @@
-"""Point-in-time inputs. The V2 seed and the immutable ledger are the replay source."""
+"""Point-in-time inputs from the frozen price history and the immutable forward ledger."""
 
 import hashlib
 from pathlib import Path
@@ -32,7 +32,7 @@ def validate(frame):
 
 def seed():
     if hashlib.sha256(SEED.read_bytes()).hexdigest() != SEED_SHA:
-        raise RuntimeError("Frozen V2 inputs changed")
+        raise RuntimeError("Frozen inputs changed")
     frame = pd.read_csv(SEED, index_col="date", parse_dates=["date", "yield_date"])
     bad = frame.index.isin(pd.to_datetime(BAD_OPENS))
     validate(frame.loc[~bad])
@@ -56,10 +56,9 @@ def attach_clock(frame):
     result = frame.copy()
     result["market_open"] = cal.market_open.reindex(dates)
     result["market_close"] = cal.market_close.reindex(dates)
-    for lag in (1, 2, 3):
-        offset = cal.index.searchsorted(dates, side="right") + lag - 1
-        result[f"due_{lag}"] = cal.index[offset]
-        result[f"due_open_{lag}"] = cal.market_open.iloc[offset].array
+    offset = cal.index.searchsorted(dates, side="right")
+    result["due_1"] = cal.index[offset]
+    result["due_open_1"] = cal.market_open.iloc[offset].array
     # Development assumption only. Forward records always override this time.
     result["decision_at"] = result.market_close + pd.Timedelta(minutes=17)
     if "observed" in result:

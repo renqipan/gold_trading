@@ -33,9 +33,7 @@ else:
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC_DATA = ROOT / "public" / "data"
 LOCAL_LOGS = ROOT / "local_logs"
-RAW_DATA = ROOT / "data" / "raw"
 LEDGER_NAME = "gold_forward_v2.json"
-LEGACY_SHA = "5679f0b342652af53acec52a926669fc55cd368b708609fe8f7fac5b6e5b331f"
 OFFLINE_MODE = False
 ACTIVE_STRATEGY = "V1"
 FORMAL_STRATEGY_VERSION = "2026-12-12-v1-net-risk"
@@ -639,7 +637,6 @@ def backtest_next_open(
     cost_bps: float | None = None,
     write_log: bool = True,
     forward_mode: bool = False,
-    legacy_price_risk: bool = False,
 ) -> tuple[pd.DataFrame, dict[str, float]]:
     """V1 next-open model. Forward mode requires an actual, timely decision."""
     bt = signal_frame.loc[test_mask].copy()
@@ -720,9 +717,6 @@ def backtest_next_open(
 
     if not 0 <= trading_cost_bps < 10000:
         raise ValueError("Trading costs must be finite and in [0, 10000) bps")
-    if legacy_price_risk and forward_mode:
-        raise ValueError("Price-only risk sizing is a historical comparison only")
-    sizing_cost = 0.0 if legacy_price_risk else trading_cost_bps
     pending_at = None
     pending_due = None
     for date, row in bt.iterrows():
@@ -846,7 +840,7 @@ def backtest_next_open(
                     pending_entry_atr,
                     config,
                     pending_entry_risk_budget,
-                    cost_bps=sizing_cost,
+                    cost_bps=trading_cost_bps,
                 )
             base_target_fraction = min(
                 config.max_position,
@@ -975,7 +969,7 @@ def backtest_next_open(
                         pending_entry_atr,
                         config,
                         pending_entry_risk_budget,
-                        cost_bps=sizing_cost,
+                        cost_bps=trading_cost_bps,
                     )
                     * pending_entry_drawdown_scale
                 )
@@ -1055,12 +1049,10 @@ def backtest_next_open(
     live["benchmark_equity"] = (1 + live["benchmark_ret"].fillna(0)).cumprod()
     if write_log:
         live.to_csv(LOCAL_LOGS / "gold_live_execution_v1.csv", encoding="utf-8-sig")
-    return live, metrics_for(
-        live, trading_cost_bps, "v1-price-risk" if legacy_price_risk else EXECUTION_ENGINE_VERSION
-    )
+    return live, metrics_for(live, trading_cost_bps)
 
 
-def metrics_for(live, trading_cost_bps, model=EXECUTION_ENGINE_VERSION):
+def metrics_for(live, trading_cost_bps):
     days = max(len(live), 1)
     total_return = live["equity"].iloc[-1] - 1
     benchmark_return = live["benchmark_equity"].iloc[-1] - 1
@@ -1088,7 +1080,7 @@ def metrics_for(live, trading_cost_bps, model=EXECUTION_ENGINE_VERSION):
         else 0.0
     )
     metrics = {
-        "execution_model": model,
+        "execution_model": EXECUTION_ENGINE_VERSION,
         "cost_bps": trading_cost_bps,
         "sharpe_definition": "annualized_excess_return_over_lagged_haircut_cash_yield",
         "total_return": float(total_return),
@@ -1304,9 +1296,6 @@ def formal_strategy_fingerprint(config):
 
 
 def load_ledger(config):
-    legacy = PUBLIC_DATA / "gold_forward_ledger.json"
-    if hashlib.sha256(legacy.read_bytes()).hexdigest() != LEGACY_SHA:
-        raise RuntimeError("V1 archive changed")
     path = PUBLIC_DATA / LEDGER_NAME
     expected = dict(
         strategyVersion=FORMAL_STRATEGY_VERSION,
@@ -1320,12 +1309,12 @@ def load_ledger(config):
         if (PUBLIC_DATA / "gold_research_latest.json").exists() and json.loads(
             (PUBLIC_DATA / "gold_research_latest.json").read_text()
         ).get("schemaVersion") == 2:
-            raise RuntimeError("Missing V2 ledger")
+            raise RuntimeError("Missing forward ledger")
         return dict(**expected, records=[])
     actual = json.loads(path.read_text())
     for key, value in expected.items():
         if actual.get(key) != value:
-            raise RuntimeError(f"V2 {key} changed, create a new version")
+            raise RuntimeError(f"Forward ledger {key} changed, create a new version")
     previous = json.loads((PUBLIC_DATA / "gold_research_latest.json").read_text())
     if previous["forwardHoldoutMetrics"]["days"] != len(actual["records"]):
         raise RuntimeError("Forward ledger count drift")
