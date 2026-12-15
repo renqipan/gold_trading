@@ -1,19 +1,25 @@
 import type { Metadata } from "next";
+import "@fontsource-variable/inter";
 import "./globals.css";
 
 export const metadata: Metadata = {
   title: "黄金交易研究站",
-  description: "基于长期趋势、CUSUM 事件与 HMM 风控的黄金交易研究看板。",
+  icons: { icon: "/mark.svg" },
+  description: "查看 COMEX 黄金收盘行情、趋势与 HMM 市场状态，跟踪 V1 策略的历史回测和独立前瞻模拟。",
 };
 
-export default function RootLayout({
-  children,
-}: Readonly<{
-  children: React.ReactNode;
-}>) {
+export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="zh-CN">
-      <body>{children}</body>
+    <html lang="zh-CN" suppressHydrationWarning>
+      <body>
+        <script
+          dangerouslySetInnerHTML={{
+            __html:
+              'try { if (localStorage.getItem("gold-theme") === "dark") document.documentElement.dataset.theme = "dark" } catch {}',
+          }}
+        />
+        {children}
+      </body>
     </html>
   );
 }
