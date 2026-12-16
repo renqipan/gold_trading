@@ -4,10 +4,18 @@ on:
   schedule:
     - cron: "17 2,14,20 * * *"
       timezone: "Asia/Shanghai"
-    # During the regular COMEX break, after the close confirmation buffer.
-    - cron: "12 16 * * *"
+    # First check after the GC close, then retry during the break if still due.
+    - cron: "12,32,52 16 * * *"
       timezone: "America/Chicago"
+    # Recovery checks only. The slot gate skips already-published data.
+    - cron: "47 */2 * * *"
+      timezone: "Asia/Shanghai"
   workflow_dispatch:
+    inputs:
+      force:
+        description: Refresh even if this slot has already been published
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -23,20 +31,29 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - name: Check out main with full history
+      - name: Check out latest main
         uses: actions/checkout@v7
         with:
           ref: main
-          fetch-depth: 0
           persist-credentials: true
 
+      - name: Check whether the latest update is due
+        id: slot
+        env:
+          FORCE_UPDATE: ${{ github.event_name == 'workflow_dispatch' && inputs.force }}
+        run: |
+          python3 scripts/test_update_slot.py
+          python3 scripts/update_slot.py
+
       - name: Set up Node.js
+        if: steps.slot.outputs.publish == 'true'
         uses: actions/setup-node@v7
         with:
           node-version: "20"
           cache: npm
 
       - name: Set up Python
+        if: steps.slot.outputs.publish == 'true'
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -44,20 +61,45 @@ jobs:
           cache-dependency-path: research/requirements.txt
 
       - name: Install website dependencies
+        if: steps.slot.outputs.publish == 'true'
         run: npm ci --no-audit --no-fund
 
       - name: Install research dependencies
+        if: steps.slot.outputs.publish == 'true'
         run: |
           python -m venv .venv-research
           .venv-research/bin/python -m pip install --disable-pip-version-check -r research/requirements.txt
 
       - name: Configure automation commit identity
+        if: steps.slot.outputs.publish == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
       - name: Update data, verify website, and publish main
+        if: steps.slot.outputs.publish == 'true'
         env:
           TZ: Asia/Shanghai
           FORCE_PUBLISH_TIMESTAMP: "1"
+          TARGET_UPDATE_SLOT: ${{ steps.slot.outputs.target_slot }}
         run: ./scripts/update_website_daily.sh
+
+      - name: Verify published data on the production domain
+        if: steps.slot.outputs.publish == 'true'
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          base=https://gold-trading-omega.vercel.app/data
+          matches() {
+            curl --fail --silent --show-error --max-time 10 "$base/$1" | cmp -s - "public/data/$1"
+          }
+          for attempt in {1..30}; do
+            if matches gold_research_latest.json && matches gold_price_series.json &&
+               matches gold_backtest.json && matches gold_forward_v2.json; then
+              echo "All four production files match $(git rev-parse --short HEAD)"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Production data did not match the pushed commit"
+          exit 1

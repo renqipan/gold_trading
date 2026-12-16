@@ -65,12 +65,12 @@ assert_target_slot_published() {
 const latest = require("./public/data/gold_research_latest.json");
 const targetSlot = process.argv[2];
 const targetEpoch = Date.parse(targetSlot);
-const observedEpoch = Date.parse(latest.priceStatus?.observedAt || "");
-if (!Number.isFinite(targetEpoch) || !Number.isFinite(observedEpoch)) {
-  throw new Error(`目标时段或网站更新时间无效：target=${targetSlot}, observed=${latest.priceStatus?.observedAt}`);
+const fetchedEpoch = Date.parse(latest.priceStatus?.fetchedAt || "");
+if (!Number.isFinite(targetEpoch) || !Number.isFinite(fetchedEpoch)) {
+  throw new Error(`目标时段或行情抓取时间无效：target=${targetSlot}, fetched=${latest.priceStatus?.fetchedAt}`);
 }
-if (observedEpoch < targetEpoch) {
-  throw new Error(`网站更新时间早于目标时段：target=${targetSlot}, observed=${latest.priceStatus.observedAt}`);
+if (fetchedEpoch < targetEpoch) {
+  throw new Error(`行情抓取时间早于目标时段：target=${targetSlot}, fetched=${latest.priceStatus.fetchedAt}`);
 }
 NODE
 }
