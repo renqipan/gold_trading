@@ -15,11 +15,11 @@
     "isFinal": true,
     "sessionDate": "2026-12-16",
     "timezone": "Asia/Shanghai",
-    "observedAt": "2026-12-17T13:05:25.761434+00:00",
-    "fetchedAt": "2026-12-17T13:05:22.417710+00:00",
+    "observedAt": "2026-12-17T22:06:30.821644+00:00",
+    "fetchedAt": "2026-12-17T22:05:53.969360+00:00",
     "intraday": {
       "date": "2026-12-17",
-      "price": 3702.5
+      "price": 3713.9
     },
     "verified": true
   },
@@ -263,7 +263,7 @@
       "source": "COMEX continuous proxy: frozen 101.QO00Y through 2026-07-10, then Sina GC"
     },
     "lastYieldDate": "2026-12-10",
-    "rateSource": "frozen",
+    "rateSource": "fresh",
     "lastConfirmed": "2026-12-16",
     "seedSha256": "5f8b02d447f86cc38ed7282ba4b911f62278e8c68142006cd49fc45e122b7fa3",
     "latestFrozenClose": 3676.2,
