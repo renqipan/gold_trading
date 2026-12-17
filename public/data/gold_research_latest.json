@@ -5,25 +5,22 @@
   "pendingReduce": false,
   "orderDate": null,
   "orderLimit": null,
-  "asOf": "2026-12-16",
+  "asOf": "2026-12-17",
   "asset": "COMEX 黄金连续合约 QO00Y/GC proxy",
   "assetDetail": "历史为东方财富 101.QO00Y，2026-07-13 起使用 AkShare/Sina GC。盘中报价单独展示。",
-  "price": 3676.2,
+  "price": 3713.9,
   "priceStatus": {
     "kind": "confirmed_daily_close",
-    "barEnd": "2026-12-16T22:00:00+00:00",
+    "barEnd": "2026-12-17T22:00:00+00:00",
     "isFinal": true,
-    "sessionDate": "2026-12-16",
+    "sessionDate": "2026-12-17",
     "timezone": "Asia/Shanghai",
-    "observedAt": "2026-12-17T22:06:30.821644+00:00",
-    "fetchedAt": "2026-12-17T22:05:53.969360+00:00",
-    "intraday": {
-      "date": "2026-12-17",
-      "price": 3713.9
-    },
+    "observedAt": "2026-12-17T22:30:23.664006+00:00",
+    "fetchedAt": "2026-12-17T22:29:47.566935+00:00",
+    "intraday": null,
     "verified": true
   },
-  "dailyChange": -0.013021182914060181,
+  "dailyChange": 0.010255154779391873,
   "isMetaEvent": false,
   "isAcceptedEvent": false,
   "marketStateCode": "s2",
@@ -41,7 +38,7 @@
   "entryFillPrice": null,
   "entryCostPrice": null,
   "entryTargetPosition": null,
-  "atrPct": 0.029840596267885305,
+  "atrPct": 0.028270243448358084,
   "risk": {
     "train_end_date": "2021-02-23",
     "validation_end_date": "2023-02-27",
@@ -125,14 +122,14 @@
     "cash_interest_earned": 0.06043378437186685
   },
   "forwardHoldoutMetrics": {
-    "ledger_sha256": "09f2dae119e4777a90484fdce3cb10209c11de27dc7087ffc6682d55531a4316",
+    "ledger_sha256": "443d538b6e70e374361022762eed6c4a2b54354798cac004177956eff7564859",
     "strategy_version": "2026-12-12-v1-net-risk",
     "config_fingerprint": "590d2b9a83a14e68fb22fa9c9f954f7a413ac677baf6e2e85e1b1bd0a0f118ca",
     "start": "2026-12-14",
-    "end": "2026-12-16",
-    "days": 3,
-    "total_return": 0.0002075483978085657,
-    "benchmark_return": -0.0027398746710793898,
+    "end": "2026-12-17",
+    "days": 4,
+    "total_return": 0.0003113387497806208,
+    "benchmark_return": 0.007487182269484416,
     "trade_days": 0,
     "backfilled_days": 3,
     "missed_signals": 0,
@@ -262,12 +259,12 @@
       "passed": true,
       "source": "COMEX continuous proxy: frozen 101.QO00Y through 2026-07-10, then Sina GC"
     },
-    "lastYieldDate": "2026-12-10",
+    "lastYieldDate": "2026-12-16",
     "rateSource": "fresh",
-    "lastConfirmed": "2026-12-16",
+    "lastConfirmed": "2026-12-17",
     "seedSha256": "5f8b02d447f86cc38ed7282ba4b911f62278e8c68142006cd49fc45e122b7fa3",
-    "latestFrozenClose": 3676.2,
-    "vendorCloseAtRefresh": 3676.2,
+    "latestFrozenClose": 3713.9,
+    "vendorCloseAtRefresh": 3713.9,
     "vendorTimeAvailable": false,
     "quarantinedHistoricalOpens": [
       "2026-07-13",
@@ -277,10 +274,10 @@
       "2026-11-23"
     ],
     "staleWarnings": [],
-    "nextConfirmationDue": "2026-12-18T00:10:00+00:00",
+    "nextConfirmationDue": "2026-12-19T00:10:00+00:00",
     "fileSha256": {
-      "gold_forward_v2.json": "2ee06afd6eed9b70ed8bbd50dbb550929ab7cb2f7cdd84033cf5aaf87ea36224",
-      "gold_price_series.json": "ed0f6f5e9cc639f8810326a52ab3999cdf5d922849f125c37251d8a73800edb4",
+      "gold_forward_v2.json": "e2960dfa346d358defaf3fb490de7ee9aabbacdd72df1c957f730db71aae84b4",
+      "gold_price_series.json": "6f22821e090ac01c5e1ab518d383312cde5e6d2d403ce1b8f06c5ebabce312d1",
       "gold_backtest.json": "d88c535acca59dbdba09dcb6bc85ed8ac1229e5ecab387cd82b8e76d9ed34bc6"
     }
   },
