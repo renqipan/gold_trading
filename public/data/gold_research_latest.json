@@ -15,11 +15,11 @@
     "isFinal": true,
     "sessionDate": "2026-12-29",
     "timezone": "Asia/Shanghai",
-    "observedAt": "2026-12-30T12:17:52.468211+00:00",
-    "fetchedAt": "2026-12-30T12:17:48.527575+00:00",
+    "observedAt": "2026-12-30T19:54:32.615557+00:00",
+    "fetchedAt": "2026-12-30T19:54:28.440323+00:00",
     "intraday": {
       "date": "2026-12-30",
-      "price": 3544.2
+      "price": 3534.5
     },
     "verified": true
   },
